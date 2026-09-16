@@ -4,6 +4,10 @@ Live terminal dashboard for a sglang inference server: prefill/decode
 histograms, TTFT and cache-miss plots, latency percentiles. Portable
 binary, no storage, no daemon.
 
+> [!TIP]
+> Running vLLM instead of sglang? There is a port:
+> [vllm-top](https://github.com/mratsim/vllm-top).
+
 <p align="center">
   <img src="media/screenshot.png" alt="sgtop dashboard: full-width prefill
   and decode graphs with the single-stream line in its own color, stream
