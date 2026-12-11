@@ -25,6 +25,11 @@ pub struct Args {
     #[arg(long)]
     pub api_key: Option<String>,
 
+    /// Read maya's JSON /metrics (Project Maya) instead of sglang's
+    /// Prometheus text exposition. The base URL still points at the server.
+    #[arg(long)]
+    pub maya: bool,
+
     /// Accept invalid/self-signed TLS certificates (homelab proxies).
     #[arg(long)]
     pub insecure: bool,

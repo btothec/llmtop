@@ -29,6 +29,8 @@ pub struct Ui {
     pub paused_since: Option<Instant>,
     /// `--insecure` is active: flagged in the header so unverified TLS is visible
     pub insecure: bool,
+    /// maya mode: the explain overlay carries the engine's own vocabulary
+    pub maya: bool,
     pub overlay: Overlay,
     pub scroll: u16,
     pub interval: f64,
@@ -54,6 +56,7 @@ impl Ui {
             window_focus: 2,
             paused_since: None,
             insecure: args.insecure,
+            maya: args.maya,
             overlay: Overlay::None,
             scroll: 0,
             interval: args.interval.clamp(0.5, 10.0),
@@ -391,8 +394,9 @@ fn draw_hero(f: &mut Frame, ui: &Ui, t: &Theme, area: Rect, d: Option<&Derived>,
                 Span::styled(format!("  ·  {}", triple(win)), Style::new().fg(t.dim)),
             ])
         };
+        let prefill_now = d.maya.and_then(|m| m.prefill_tok_s).or(d.prefill_instant);
         let mut rates = vec![
-            rate_line("prefill", d.prefill_instant, &d.prefill_rate, t.s2),
+            rate_line("prefill", prefill_now, &d.prefill_rate, t.s2),
             rate_line("decode", d.decode_instant, &d.decode_rate, t.s1),
         ];
         // prompt-size context, the same pair gloss the latency row subtitle
@@ -449,10 +453,19 @@ fn draw_hero(f: &mut Frame, ui: &Ui, t: &Theme, area: Rect, d: Option<&Derived>,
                 }
             })
             .collect();
-        pool_lines.push(Line::from(Span::styled(
-            " full = requests queue",
-            Style::new().fg(t.dim),
-        )));
+        if d.pools.is_empty() {
+            // maya reports resident expert tiers, not a fillable KV pool:
+            // an empty cell with the queue alarm gloss would read as a lie
+            pool_lines.push(Line::from(Span::styled(
+                " no token pools",
+                Style::new().fg(t.dim),
+            )));
+        } else {
+            pool_lines.push(Line::from(Span::styled(
+                " full = requests queue",
+                Style::new().fg(t.dim),
+            )));
+        }
         cells.push(("MEMORY POOLS".into(), pool_lines));
     }
 
@@ -1185,28 +1198,65 @@ fn cache_col_kvs(d: Option<&Derived>, t: &Theme) -> Vec<Kv> {
             ),
             "tok/s served from the cache · cache misses the GPU computed",
         ));
-        c.push(Kv::colored(
-            "evictions/s",
-            fmt_num(d.evict_rate),
-            "device KV cache slots freed to make room",
-            trouble_color(t, d.evict_rate),
-        ));
-        c.push(Kv::plain(
-            "l2 dev\u{b7}host",
-            format!("{} · {}", fmt_pct(d.l2_device), fmt_pct(d.l2_host)),
-            "prompt portions served from GPU / host RAM",
-        ));
-        c.push(Kv::plain(
-            "l2 wb\u{b7}rb",
-            format!("{} · {}", fmt_num(d.l2_wb), fmt_num(d.l2_rb)),
-            "tokens/s written to / read back from host tier",
-        ));
-        c.push(Kv::colored(
-            "l2 drop/s",
-            fmt_num(d.l2_drop),
-            "device tokens destroyed without a host backup",
-            trouble_color(t, d.l2_drop),
-        ));
+        if let Some(m) = &d.maya {
+            let hit_color = match m.vram_hit {
+                Some(v) if v < 0.5 => t.bad,
+                Some(v) if v < 0.8 => t.warn,
+                Some(_) => t.good,
+                None => t.dim,
+            };
+            c.push(Kv::colored(
+                "expert vram",
+                fmt_pct(m.vram_hit),
+                "share of routed experts found in the GPU's resident tier",
+                hit_color,
+            ));
+            let per_token =
+                |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "—".into());
+            c.push(Kv::plain(
+                "ram·disk·promo",
+                format!(
+                    "{} · {} · {}",
+                    per_token(m.ram_fetch),
+                    per_token(m.disk),
+                    per_token(m.promo)
+                ),
+                "experts a token fetched from RAM, the SSD, or promoted into VRAM",
+            ));
+            c.push(Kv::plain(
+                "engram",
+                format!(
+                    "{} · {}/{}",
+                    fmt_pct(m.engram_hit),
+                    fmt_num(m.engram_rows),
+                    fmt_num(m.engram_cap)
+                ),
+                "n-gram memory lookups served from the host cache, rows held/capacity",
+            ));
+        } else {
+            c.push(Kv::colored(
+                "evictions/s",
+                fmt_num(d.evict_rate),
+                "device KV cache slots freed to make room",
+                trouble_color(t, d.evict_rate),
+            ));
+            c.push(Kv::plain(
+                "l2 dev\u{b7}host",
+                format!("{} · {}", fmt_pct(d.l2_device), fmt_pct(d.l2_host)),
+                "prompt portions served from GPU / host RAM",
+            ));
+            c.push(Kv::plain(
+                "l2 wb\u{b7}rb",
+                format!("{} · {}", fmt_num(d.l2_wb), fmt_num(d.l2_rb)),
+                "tokens/s written to / read back from host tier",
+            ));
+            c.push(Kv::colored(
+                "l2 drop/s",
+                fmt_num(d.l2_drop),
+                "device tokens destroyed without a host backup",
+                trouble_color(t, d.l2_drop),
+            ));
+        }
     }
     c
 }
@@ -1242,55 +1292,72 @@ fn health_col_kvs(
             "moments when prefill work froze every stream",
             scol,
         ));
+        // binary sglang alarm channels: maya does not export them, so their
+        // quiet summary would claim a check that was never made
         let mut quiet: Vec<&str> = Vec::new();
-        if alarms.retraction {
-            h.push(Kv::colored(
-                "retractions/s",
-                fmt_num(d.retract_rate),
-                "requests restarted mid-answer — the worst kind",
-                trouble_color(t, d.retract_rate),
-            ));
-        } else {
-            quiet.push("retraction");
-        }
-        if alarms.http_503 {
-            h.push(Kv::colored(
-                "503/s",
-                fmt_num(d.http_503_rate),
-                "requests refused outright",
-                trouble_color(t, d.http_503_rate),
-            ));
-        } else {
-            quiet.push("503");
-        }
-        if alarms.l2_drop {
-            h.push(Kv::colored(
-                "l2 drop/s",
-                fmt_num(d.l2_drop),
-                "device tokens destroyed without a host backup",
-                trouble_color(t, d.l2_drop),
-            ));
-        } else {
-            quiet.push("l2 drop");
+        if d.maya.is_none() {
+            if alarms.retraction {
+                h.push(Kv::colored(
+                    "retractions/s",
+                    fmt_num(d.retract_rate),
+                    "requests restarted mid-answer — the worst kind",
+                    trouble_color(t, d.retract_rate),
+                ));
+            } else {
+                quiet.push("retraction");
+            }
+            if alarms.http_503 {
+                h.push(Kv::colored(
+                    "503/s",
+                    fmt_num(d.http_503_rate),
+                    "requests refused outright",
+                    trouble_color(t, d.http_503_rate),
+                ));
+            } else {
+                quiet.push("503");
+            }
+            if alarms.l2_drop {
+                h.push(Kv::colored(
+                    "l2 drop/s",
+                    fmt_num(d.l2_drop),
+                    "device tokens destroyed without a host backup",
+                    trouble_color(t, d.l2_drop),
+                ));
+            } else {
+                quiet.push("l2 drop");
+            }
         }
         if !quiet.is_empty() {
             // compact channel names: the line shares the panel with the full
             // rows it replaces
             h.push(Kv::gloss_only(format!("quiet: {}", quiet.join("·"))));
         }
-        h.push(Kv::plain(
-            "cpu cores/s",
-            format!(
-                "{:.1}/{:.1}/{:.1}",
-                d.cpu_tokenizer.unwrap_or(0.0),
-                d.cpu_detokenizer.unwrap_or(0.0),
-                d.cpu_scheduler.unwrap_or(0.0)
-            ),
-            "",
-        ));
-        h.push(Kv::gloss_only(
-            "tokenizer · detokenizer · scheduler".to_string(),
-        ));
+        if let Some(m) = &d.maya {
+            h.push(Kv::colored(
+                "loop guard",
+                format!(
+                    "{:.0} seen · {:.0} stopped",
+                    m.loop_detected.unwrap_or(0.0),
+                    m.loop_stopped.unwrap_or(0.0)
+                ),
+                "repeating answers the loop guard caught since engine start",
+                trouble_color(t, m.loop_detected),
+            ));
+        } else {
+            h.push(Kv::plain(
+                "cpu cores/s",
+                format!(
+                    "{:.1}/{:.1}/{:.1}",
+                    d.cpu_tokenizer.unwrap_or(0.0),
+                    d.cpu_detokenizer.unwrap_or(0.0),
+                    d.cpu_scheduler.unwrap_or(0.0)
+                ),
+                "",
+            ));
+            h.push(Kv::gloss_only(
+                "tokenizer · detokenizer · scheduler".to_string(),
+            ));
+        }
     }
     h
 }
@@ -1366,19 +1433,34 @@ fn draw_detail(
             ));
             text.push('\n');
             let s = d.stalls[focus];
-            text.push_str(&format!(
-                "stalls {} × {:.1}s in {} · evict/s {} · retract/s {} · 503/s {}",
-                s.count,
-                if s.count > 0 {
-                    s.seconds / s.count.max(1) as f64
-                } else {
-                    0.0
-                },
-                WIN_LABELS[focus],
-                fmt_num(d.evict_rate),
-                fmt_num(d.retract_rate),
-                fmt_num(d.http_503_rate)
-            ));
+            if let Some(m) = &d.maya {
+                text.push_str(&format!(
+                    "stalls {} × {:.1}s in {} · loop guard {:.0} seen · {:.0} stopped",
+                    s.count,
+                    if s.count > 0 {
+                        s.seconds / s.count.max(1) as f64
+                    } else {
+                        0.0
+                    },
+                    WIN_LABELS[focus],
+                    m.loop_detected.unwrap_or(0.0),
+                    m.loop_stopped.unwrap_or(0.0)
+                ));
+            } else {
+                text.push_str(&format!(
+                    "stalls {} × {:.1}s in {} · evict/s {} · retract/s {} · 503/s {}",
+                    s.count,
+                    if s.count > 0 {
+                        s.seconds / s.count.max(1) as f64
+                    } else {
+                        0.0
+                    },
+                    WIN_LABELS[focus],
+                    fmt_num(d.evict_rate),
+                    fmt_num(d.retract_rate),
+                    fmt_num(d.http_503_rate)
+                ));
+            }
         }
         let b = block(t, "Queues & health", None);
         f.render_widget(
@@ -1409,7 +1491,11 @@ fn draw_detail(
     let b2 = block(
         t,
         "Cache",
-        Some("prefix-cache hits, traffic and the L2 tiers"),
+        Some(if d.is_some_and(|d| d.maya.is_some()) {
+            "prefix-cache hits and the engine's memory tiers"
+        } else {
+            "prefix-cache hits, traffic and the L2 tiers"
+        }),
     );
     let c = cache_col_kvs(d, t);
     let inner2 = b2.inner(cols[1]);
@@ -1647,6 +1733,10 @@ fn draw_explain(f: &mut Frame, ui: &Ui, t: &Theme, area: Rect) {
     section("Cache hit & the L2 tiers", "How much of each new prompt the server already remembers from earlier turns. The cache-misses plot tracks the opposite side: computed prompt tokens/s, the text the GPU had to read because no cache tier held it. High cache hit = fast starts and less work. A sudden drop usually means a restart or very different traffic.\n\nLarge servers often keep a second, bigger cache tier in host RAM (the \"host\" pool). The l2 dev\u{b7}host line shows how much of the recent prefill work was served from the GPU-resident tier vs the host tier; wb\u{b7}rb is how many tokens per second are being written down to, or read back from, that tier. l2 drop/s counts device tokens destroyed without a host backup \u{2014} work the host tier failed to save; it should be zero.", &mut lines);
     section("Speculative accept", "The model tries to guess several words ahead and checks them in one go. Accept rate is how often the guesses are right; accept length is how many words each lucky guess saves. High numbers make everything feel faster.", &mut lines);
     section("Retractions & evictions", "A retraction means a running request was abandoned and restarted — its user watched their answer reset. Evictions free device KV cache slots to make room; the freed prefixes may already be backed up to the host tier, so steady recycling is normal while a spike means memory pressure. l2 drop/s is the harmful one: device tokens destroyed without a host backup, work truly lost.", &mut lines);
+
+    if ui.maya {
+        section("Maya engine", "sgtop reads maya's JSON /metrics, not sglang's Prometheus exposition: token rates come from the engine's live decode rate and prompt-progress readings, and the latency percentiles are accumulated from the finished requests maya keeps. The Cache panel shows the engine's own memory tiers instead of sglang's L2 cache: expert vram is the share of routed mixture-of-experts parameters found in the GPU-resident tier, ram·disk·promo are experts a token had to fetch from the RAM tier, the SSD, or promote into VRAM, and engram is the n-gram memory's host cache hit rate. The loop guard counts repeated or stuck answers the engine noticed and stopped.", &mut lines);
+    }
 
     f.render_widget(Paragraph::new(lines).scroll((ui.scroll, 0)), inner);
 }

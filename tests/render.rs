@@ -70,6 +70,51 @@ fn shared_with_bodies(bodies: &[String]) -> Arc<Shared> {
     Arc::new(shared)
 }
 
+// maya JSON /metrics, converted through the adapter: the maya branch of the
+// dashboard must show the expert tiers and say there are no token pools.
+fn shared_with_maya() -> Arc<Shared> {
+    let body = |tok_s: f64| {
+        format!(
+            r#"{{
+                "engine": {{"model": "deepseek-v4.1-flash", "model_label": "DeepSeek V4.1", "maya_version": "1.1.90"}},
+                "live": {{"state": "generating", "active": 1, "queued": 0, "tok_s": {tok_s},
+                          "prompt_read": 4000, "prompt_total": 4000, "prompt_reused": 1000, "generated": 120}},
+                "tiers": {{"now": {{"vram_hit": 0.97, "ram_fetch": 1.2, "disk": 0.1, "promo": 0.2,
+                                   "helper_ms": 0.08, "eg_cache_rows": 1000, "eg_cache_cap": 2000,
+                                   "eg_lookup_rows": 400, "eg_lookup_hits": 300, "slot_disk": 4}}}},
+                "requests": [{{
+                    "time": 1.0, "duration_s": 2.5, "prompt_ms": 1000.0,
+                    "decode_ms": 1400.0, "output_tokens": 70, "prompt_tokens": 500, "reused": 300
+                }}],
+                "requests_kept": 1,
+                "totals": {{"prompt_tokens": 500, "reused": 300, "drafts_accepted": 8, "drafts_offered": 10}},
+                "loop_guard": {{"detected": 1, "stopped": 0}}
+            }}"#
+        )
+    };
+    let shared = Shared {
+        history: Mutex::new(History::default()),
+        last_ok: Mutex::new(Some(Instant::now())),
+        last_error: Mutex::new(None),
+        paused: AtomicBool::new(false),
+        interval_ms: std::sync::atomic::AtomicU64::new(1000),
+        peaks: Mutex::new(sgtop::derive::Peaks::default()),
+        alarms: Mutex::new(sgtop::derive::Alarms::default()),
+    };
+    let mut adapter = sgtop::maya::Adapter::new();
+    let mut h = shared.history.lock().unwrap();
+    let t0 = Instant::now();
+    h.push(t0, adapter.convert(&body(100.0), t0).unwrap());
+    h.push(
+        t0 + std::time::Duration::from_secs(1),
+        adapter
+            .convert(&body(120.0), t0 + std::time::Duration::from_secs(1))
+            .unwrap(),
+    );
+    drop(h);
+    Arc::new(shared)
+}
+
 fn render_at(cols: u16, rows: u16, overlay: Overlay) -> String {
     let shared = shared_with_fixture();
     let backend = TestBackend::new(cols, rows);
@@ -94,12 +139,84 @@ fn ui_default() -> Ui {
     Ui::new(&sgtop::args::Args {
         url: "http://localhost:30000".into(),
         api_key: None,
+        maya: false,
         insecure: false,
         interval: 1.0,
         theme: "gruvbox".into(),
         compact: false,
         once: false,
     })
+}
+
+#[test]
+fn maya_layout_shows_expert_tiers_and_no_token_pools() {
+    let shared = shared_with_maya();
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let ui = Ui {
+        maya: true,
+        ..ui_default()
+    };
+    terminal.draw(|f| draw(f, &ui, &shared)).unwrap();
+    let mut out = String::new();
+    for row in 0..30 {
+        for col in 0..120 {
+            out.push(
+                terminal.backend().buffer()[(col, row)]
+                    .symbol()
+                    .chars()
+                    .next()
+                    .unwrap_or(' '),
+            );
+        }
+        out.push('\n');
+    }
+    assert!(out.contains("DeepSeek V4.1"), "maya model missing:\n{out}");
+    assert!(
+        out.contains("expert vram"),
+        "maya expert tier row missing:\n{out}"
+    );
+    assert!(
+        out.contains("no token pools"),
+        "maya pool note missing:\n{out}"
+    );
+    assert!(
+        !out.contains("l2 dev"),
+        "sglang L2 rows leaked into the maya layout:\n{out}"
+    );
+}
+
+#[test]
+fn maya_explain_overlay_names_the_engine() {
+    let shared = shared_with_maya();
+    let backend = TestBackend::new(120, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut ui = ui_default();
+    ui.maya = true;
+    ui.overlay = Overlay::Explain;
+    let mut found = false;
+    for scroll in 0..=160u16 {
+        ui.scroll = scroll;
+        terminal.draw(|f| draw(f, &ui, &shared)).unwrap();
+        let mut out = String::new();
+        for row in 0..40 {
+            for col in 0..120 {
+                out.push(
+                    terminal.backend().buffer()[(col, row)]
+                        .symbol()
+                        .chars()
+                        .next()
+                        .unwrap_or(' '),
+                );
+            }
+            out.push('\n');
+        }
+        if out.contains("Maya engine") {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "maya explain section missing at every scroll offset");
 }
 
 #[test]

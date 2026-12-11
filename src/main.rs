@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Parser;
 
-use sgtop::{args::Args, metrics, scrape, ui};
+use sgtop::{args::Args, scrape, ui};
 
 /// Rewrites a scrape or parse failure for the anyhow return: parser bails
 /// embed label values verbatim, so the printed message must carry no raw
@@ -24,6 +24,7 @@ fn main() -> Result<()> {
             eprintln!("\u{26a0} insecure TLS: the bearer token and metrics transit unverified");
         }
         let mut h = sgtop::history::History::default();
+        let mut maya_adapter = sgtop::maya::Adapter::new();
         // two scrapes so windows have a base for rates/quantiles
         for (i, wait) in [0.0, args.interval.clamp(0.5, 10.0)]
             .into_iter()
@@ -34,7 +35,8 @@ fn main() -> Result<()> {
             }
             let body = scrape::fetch_once(&url, args.api_key.as_deref(), args.insecure)
                 .map_err(safe_err)?;
-            let sample = metrics::parse(&body).map_err(safe_err)?;
+            let sample =
+                scrape::parse_body(&body, args.maya, &mut maya_adapter).map_err(safe_err)?;
             h.push(Instant::now(), sample);
         }
         let mut peaks = sgtop::derive::Peaks::default();
@@ -47,7 +49,13 @@ fn main() -> Result<()> {
         (args.interval.clamp(0.5, 10.0) * 1000.0) as u64,
         Ordering::Relaxed,
     );
-    scrape::spawn_scraper(shared.clone(), url, args.api_key.clone(), args.insecure);
+    scrape::spawn_scraper(
+        shared.clone(),
+        url,
+        args.api_key.clone(),
+        args.insecure,
+        args.maya,
+    );
 
     let mut terminal = ratatui::init();
     let mut ui_state = ui::Ui::new(&args);

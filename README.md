@@ -96,6 +96,21 @@ sgtop --once                # one text snapshot, for scripts/cron
 transit without TLS verification. While it is active, a `⚠ insecure TLS`
 marker appears in the header and in `--once` output.
 
+### Project Maya
+
+maya serves a JSON `/metrics` rather than sglang's Prometheus text. Point sgtop
+at the same base URL with `--maya`:
+
+```
+sgtop --maya --url http://127.0.0.1:8000
+```
+
+The engine's live decode rate and prompt-progress readings feed the same rate
+graphs, the latency percentiles accumulate from the finished requests maya
+keeps, and the Cache panel shows maya's expert tiers and engram lookup cache
+instead of sglang's L2 rows. maya allocates no fillable KV pool, so the memory
+pools cell says so; `--once` works in both modes.
+
 ## Keys
 
 | Key | Action |

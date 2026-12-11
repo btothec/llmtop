@@ -15,6 +15,13 @@ fn fam(name: &'static str) -> impl Fn(&SeriesKey) -> bool + Copy {
     move |k: &SeriesKey| k.name == name
 }
 
+/// True when a sample came from the maya adapter: its maya:* gauges replace
+/// counter-derived prefill readings, since maya reports a reading rate and
+/// only moves prompt progress at its own log intervals.
+fn is_maya(s: &Sample) -> bool {
+    s.simple.keys().any(|k| k.name.starts_with("maya:"))
+}
+
 fn fam_labeled(
     name: &'static str,
     lk: &'static str,
@@ -137,12 +144,31 @@ pub struct Graphs {
     pub dt: Vec<f64>,
 }
 
+/// maya-specific readings the dashboard shows in place of sglang's L2-tier
+/// rows: expert residency per routed token, the engram lookup cache, and the
+/// loop guard's counters. Present only when the scrape carries maya:* gauges.
+#[derive(Clone, Copy, Default)]
+pub struct MayaExtra {
+    pub vram_hit: Option<f64>,
+    pub ram_fetch: Option<f64>,
+    pub disk: Option<f64>,
+    pub promo: Option<f64>,
+    pub prefill_tok_s: Option<f64>,
+    pub engram_hit: Option<f64>,
+    pub engram_rows: Option<f64>,
+    pub engram_cap: Option<f64>,
+    pub slot_disk: Option<f64>,
+    pub loop_detected: Option<f64>,
+    pub loop_stopped: Option<f64>,
+}
+
 /// Everything the UI needs for one draw: rates, quantiles, and pools
 /// computed per call, plus the graphs and stall flags from the cached
 /// per-push window scan (`History::scan`).
 pub struct Derived {
     pub model: String,
     pub engine: String,
+    pub maya: Option<MayaExtra>,
     pub running: Option<f64>,
     pub queue: Option<f64>,
     pub decode_rate: Triple,
@@ -204,6 +230,26 @@ fn rate_triple(h: &History, pred: impl Fn(&SeriesKey) -> bool + Copy) -> Triple 
         out[i] = h.rate_sum(pred, *w);
     }
     out
+}
+
+/// Windowed mean of maya's reported read rate: the continuous prefill signal,
+/// in place of the counter deltas maya only updates at its log intervals.
+fn maya_prefill_triple(h: &History) -> Triple {
+    let mut out = [None; 3];
+    for (i, window) in WINDOWS.iter().enumerate() {
+        out[i] = maya_gauge_mean(h, "maya:prefill_tok_s", *window);
+    }
+    out
+}
+
+/// Mean of a maya gauge over one window, when any sample carried it.
+fn maya_gauge_mean(h: &History, name: &'static str, window: Duration) -> Option<f64> {
+    let vals: Vec<f64> = h
+        .window_entries(window)
+        .iter()
+        .filter_map(|e| e.sample.gauge(name))
+        .collect();
+    (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
 }
 
 fn latency_triple(h: &History, name: &'static str) -> LatencyTriple {
@@ -345,11 +391,15 @@ pub fn update_peaks(peaks: &mut Peaks, h: &History) {
         &cur.sample,
         fam_labeled(TOKENS_TOTAL, "mode", "decode"),
     ) / dt;
-    let prefill = counter_rate(
-        &prev.sample,
-        &cur.sample,
-        fam_labeled(TOKENS_TOTAL, "mode", "prefill_compute"),
-    ) / dt;
+    let prefill = if is_maya(&cur.sample) {
+        cur.sample.gauge("maya:prefill_tok_s").unwrap_or(0.0)
+    } else {
+        counter_rate(
+            &prev.sample,
+            &cur.sample,
+            fam_labeled(TOKENS_TOTAL, "mode", "prefill_compute"),
+        ) / dt
+    };
     if decode > peaks.decode.unwrap_or(0.0) {
         peaks.decode = Some(decode);
     }
@@ -455,7 +505,16 @@ pub fn scan_window(h: &History) -> Graphs {
             continue;
         }
         decode.push_interval(&pair[0].sample, &pair[1].sample, decode_lane(), d);
-        prefill.push_interval(&pair[0].sample, &pair[1].sample, prefill_lane(), d);
+        if is_maya(&pair[1].sample) {
+            // maya's prompt-progress counter jumps only at engine log
+            // intervals; the reported read rate is the continuous signal
+            let rate = pair[1].sample.gauge("maya:prefill_tok_s").unwrap_or(0.0);
+            prefill.vals.push(rate);
+            prefill.absent_old.push(false);
+            prefill.absent_new.push(false);
+        } else {
+            prefill.push_interval(&pair[0].sample, &pair[1].sample, prefill_lane(), d);
+        }
         evictions.push_interval(
             &pair[0].sample,
             &pair[1].sample,
@@ -465,13 +524,19 @@ pub fn scan_window(h: &History) -> Graphs {
         // a missing counter family stores a gap, never a measured zero:
         // the rate lanes keep their 0-on-absence convention for the stall
         // fold, while the misses plot has no such consumer
-        let misses_absent = !pair[0].sample.simple.keys().any(input_lane())
-            || !pair[1].sample.simple.keys().any(input_lane());
-        cache_misses.push(if misses_absent {
-            None
+        if is_maya(&pair[1].sample) {
+            // maya's reported read rate is the computed-prompt rate
+            // (cached prefix excluded), the same signal the misses plot wants
+            cache_misses.push(pair[1].sample.gauge("maya:prefill_tok_s"));
         } else {
-            Some(counter_rate(&pair[0].sample, &pair[1].sample, input_lane()) / d)
-        });
+            let misses_absent = !pair[0].sample.simple.keys().any(input_lane())
+                || !pair[1].sample.simple.keys().any(input_lane());
+            cache_misses.push(if misses_absent {
+                None
+            } else {
+                Some(counter_rate(&pair[0].sample, &pair[1].sample, input_lane()) / d)
+            });
+        }
         let reappearance = decode.absent_old.last() == Some(&true) && decode_seen;
         gap_after_seen.push(reappearance);
         // the pair's earlier sample counts as evidence for the next interval
@@ -565,6 +630,34 @@ fn host_pool(h: &History) -> Option<(f64, f64, f64)> {
         .sum_gauge(fam("sglang:hicache_host_used_tokens"))
         .unwrap_or(0.0);
     Some((used / total, used, total))
+}
+
+/// Collect maya's extra gauges when this scrape carries them; absent for
+/// sglang exporters, which then keep the L2-tier rows.
+fn maya_extra(h: &History) -> Option<MayaExtra> {
+    let present = h
+        .last()?
+        .sample
+        .simple
+        .keys()
+        .any(|k| k.name.starts_with("maya:"));
+    if !present {
+        return None;
+    }
+    let gauge = |name: &'static str| h.gauge_pred(fam(name));
+    Some(MayaExtra {
+        vram_hit: gauge("maya:vram_hit"),
+        ram_fetch: gauge("maya:ram_fetch"),
+        disk: gauge("maya:disk"),
+        promo: gauge("maya:promo"),
+        prefill_tok_s: gauge("maya:prefill_tok_s"),
+        engram_hit: gauge("maya:engram_hit_rate"),
+        engram_rows: gauge("maya:engram_rows"),
+        engram_cap: gauge("maya:engram_cap"),
+        slot_disk: gauge("maya:slot_disk"),
+        loop_detected: gauge("maya:loop_detected"),
+        loop_stopped: gauge("maya:loop_stopped"),
+    })
 }
 
 pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
@@ -679,10 +772,14 @@ pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
         h,
         fam_labeled("sglang:realtime_tokens_total", "mode", "decode"),
     );
-    let prefill_rate = rate_triple(
-        h,
-        fam_labeled("sglang:realtime_tokens_total", "mode", "prefill_compute"),
-    );
+    let prefill_rate = if is_maya(&last.sample) {
+        maya_prefill_triple(h)
+    } else {
+        rate_triple(
+            h,
+            fam_labeled("sglang:realtime_tokens_total", "mode", "prefill_compute"),
+        )
+    };
     let evict_rate = h.rate_sum(fam("sglang:evicted_tokens_total"), WINDOWS[2]);
     let retract_rate = h.rate_sum(fam("sglang:num_retracted_reqs"), WINDOWS[2]);
     let http_503_rate = h.rate_sum(
@@ -727,11 +824,25 @@ pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
     // on the engine's log interval, so the 60s window is the meaningful span.
     // The engine gauge serves as fallback for exporters without the counter.
     let cache_cached = h.rate_sum(any_hit_lane(), WINDOWS[2]);
-    let cache_computed = h.rate_sum(input_lane(), WINDOWS[2]);
+    let cache_computed = if is_maya(&last.sample) {
+        maya_gauge_mean(h, "maya:prefill_tok_s", WINDOWS[2])
+    } else {
+        h.rate_sum(input_lane(), WINDOWS[2])
+    };
     let eff_total = h.rate_sum(fam(EFFECTIVE_TOTAL), WINDOWS[2]);
-    let cache_hit = match (cache_cached, eff_total) {
-        (Some(c), Some(t)) if t > 0.0 => Some((c / t).clamp(0.0, 1.0)),
-        _ => h.gauge_pred(fam("sglang:cache_hit_rate")),
+    let cache_hit = if is_maya(&last.sample) {
+        // gauge-smoothed computed side; fall back to the session gauge
+        match (cache_cached, cache_computed) {
+            (Some(c), Some(computed)) if c + computed > 0.0 => {
+                Some((c / (c + computed)).clamp(0.0, 1.0))
+            }
+            _ => h.gauge_pred(fam("sglang:cache_hit_rate")),
+        }
+    } else {
+        match (cache_cached, eff_total) {
+            (Some(c), Some(t)) if t > 0.0 => Some((c / t).clamp(0.0, 1.0)),
+            _ => h.gauge_pred(fam("sglang:cache_hit_rate")),
+        }
     };
 
     let graphs = h.scan().cloned()?;
@@ -759,6 +870,7 @@ pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
     Some(Derived {
         model,
         engine,
+        maya: maya_extra(h),
         running,
         queue,
         decode_rate,

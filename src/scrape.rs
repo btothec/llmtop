@@ -121,6 +121,12 @@ pub fn metrics_url(base: &str) -> String {
     }
 }
 
+/// True when a scrape body is a JSON object: maya's `/metrics` speaks JSON,
+/// and parsing it as Prometheus text would silently yield an empty sample.
+pub fn looks_like_json(body: &str) -> bool {
+    body.trim_start().starts_with('{')
+}
+
 /// Upper bound, in visible characters, of a display-bound error message.
 const MAX_ERROR_CHARS: usize = 256;
 
@@ -162,43 +168,71 @@ pub fn fetch_once(url: &str, api_key: Option<&str>, insecure: bool) -> Result<St
     fetch(&agent, url, api_key)
 }
 
-pub fn spawn_scraper(shared: Arc<Shared>, url: String, api_key: Option<String>, insecure: bool) {
+/// Convert one scrape body with the mode's parser. In sglang mode a JSON
+/// body (maya's `/metrics`) is a clear operator error, not an empty scrape.
+pub fn parse_body(
+    body: &str,
+    maya: bool,
+    adapter: &mut crate::maya::Adapter,
+) -> Result<metrics::Sample> {
+    if maya {
+        adapter.convert(body, Instant::now())
+    } else if looks_like_json(body) {
+        Err(anyhow::anyhow!(
+            "this endpoint returns JSON (maya /metrics); rerun with --maya"
+        ))
+    } else {
+        metrics::parse(body)
+    }
+}
+
+pub fn spawn_scraper(
+    shared: Arc<Shared>,
+    url: String,
+    api_key: Option<String>,
+    insecure: bool,
+    maya: bool,
+) {
     let agent = agent(insecure, Duration::from_secs(5));
+    let mut adapter = crate::maya::Adapter::new();
     std::thread::spawn(move || loop {
         if !shared.paused.load(Ordering::Relaxed) {
             match fetch(&agent, &url, api_key.as_deref()) {
-                Ok(body) => match metrics::parse(&body) {
-                    // a rejected payload (e.g. series cap) leaves history and peaks
-                    // untouched so the UI goes stale under the error banner
-                    Ok(sample) => {
-                        if let Ok(mut h) = shared.history.lock() {
-                            h.push(Instant::now(), sample);
-                        }
-                        if let Ok(mut p) = shared.peaks.lock() {
-                            if let Ok(h) = shared.history.lock() {
-                                crate::derive::update_peaks(&mut p, &h);
+                Ok(body) => {
+                    let parsed = parse_body(&body, maya, &mut adapter);
+                    match parsed {
+                        // a rejected payload (e.g. series cap) leaves history and peaks
+                        // untouched so the UI goes stale under the error banner
+                        Ok(sample) => {
+                            if let Ok(mut h) = shared.history.lock() {
+                                h.push(Instant::now(), sample);
+                            }
+                            if let Ok(mut p) = shared.peaks.lock() {
+                                if let Ok(h) = shared.history.lock() {
+                                    crate::derive::update_peaks(&mut p, &h);
+                                }
+                            }
+                            if let Ok(mut a) = shared.alarms.lock() {
+                                if let Ok(h) = shared.history.lock() {
+                                    crate::derive::update_alarms(&mut a, &h);
+                                }
+                            }
+                            if let Ok(mut t) = shared.last_ok.lock() {
+                                *t = Some(Instant::now());
+                            }
+                            if let Ok(mut e) = shared.last_error.lock() {
+                                *e = None;
                             }
                         }
-                        if let Ok(mut a) = shared.alarms.lock() {
-                            if let Ok(h) = shared.history.lock() {
-                                crate::derive::update_alarms(&mut a, &h);
+                        Err(e) => {
+                            // the message may embed hostile label values
+                            // (series keys render verbatim in parser bails)
+                            if let Ok(mut slot) = shared.last_error.lock() {
+                                *slot = Some(sanitize_for_terminal(&format!("{e:#}")));
                             }
                         }
-                        if let Ok(mut t) = shared.last_ok.lock() {
-                            *t = Some(Instant::now());
-                        }
-                        if let Ok(mut e) = shared.last_error.lock() {
-                            *e = None;
-                        }
                     }
-                    Err(e) => {
-                        // the message may embed hostile label values
-                        // (series keys render verbatim in parser bails)
-                        if let Ok(mut slot) = shared.last_error.lock() {
-                            *slot = Some(sanitize_for_terminal(&format!("{e:#}")));
-                        }
-                    }
-                },
+                }
                 Err(e) => {
                     if let Ok(mut slot) = shared.last_error.lock() {
                         *slot = Some(sanitize_for_terminal(&format!("{e:#}")));

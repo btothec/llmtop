@@ -46,7 +46,8 @@ fn print_snapshot(d: &Derived, peaks: &derive::Peaks) -> String {
     let f = d.window_focus;
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
-        "sglang {} ({}) — running {} · queue {} · pools: {}",
+        "{} {} ({}) — running {} · queue {} · pools: {}",
+        if d.maya.is_some() { "maya" } else { "sglang" },
         crate::scrape::sanitize_for_terminal(&d.model),
         crate::scrape::sanitize_for_terminal(&d.engine),
         num(d.running),
@@ -60,10 +61,11 @@ fn print_snapshot(d: &Derived, peaks: &derive::Peaks) -> String {
             .collect::<Vec<_>>()
             .join(" / ")
     ));
+    let prefill_now = d.maya.and_then(|m| m.prefill_tok_s).or(d.prefill_instant);
     lines.push(format!(
         "tokens: decode {} · prefill {} (5s/15s/60s: {}/{}/{}) · cache hit {} · spec accept {}",
         tok(d.decode_instant),
-        tok(d.prefill_instant),
+        tok(prefill_now),
         tok(d.decode_rate[0]),
         tok(d.decode_rate[1]),
         tok(d.decode_rate[2]),
@@ -81,14 +83,34 @@ fn print_snapshot(d: &Derived, peaks: &derive::Peaks) -> String {
         ));
     }
     let pk = |v: Option<f64>| v.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into());
-    lines.push(format!(
-        "l2: dev {} · host {} · wb {} tok/s · rb {} tok/s · drop {} tok/s",
-        pct(d.l2_device),
-        pct(d.l2_host),
-        num(d.l2_wb),
-        num(d.l2_rb),
-        num(d.l2_drop)
-    ));
+    if let Some(m) = &d.maya {
+        let per_token = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "—".into());
+        lines.push(format!(
+            "maya: expert vram {} · ram/disk/promo {}/{}/{} · engram {} ({}/{}) · loop guard {} seen · {} stopped",
+            pct(m.vram_hit),
+            per_token(m.ram_fetch),
+            per_token(m.disk),
+            per_token(m.promo),
+            pct(m.engram_hit),
+            num(m.engram_rows),
+            num(m.engram_cap),
+            num(m.loop_detected),
+            num(m.loop_stopped)
+        ));
+    }
+    let l2_present = [d.l2_device, d.l2_host, d.l2_wb, d.l2_rb, d.l2_drop]
+        .iter()
+        .any(|v| v.is_some());
+    if d.maya.is_none() && l2_present {
+        lines.push(format!(
+            "l2: dev {} · host {} · wb {} tok/s · rb {} tok/s · drop {} tok/s",
+            pct(d.l2_device),
+            pct(d.l2_host),
+            num(d.l2_wb),
+            num(d.l2_rb),
+            num(d.l2_drop)
+        ));
+    }
     lines.push(format!(
         "peaks (this run): decode {} · prefill {} · single stream {} tok/s",
         pk(peaks.decode),
