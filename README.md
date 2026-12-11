@@ -24,6 +24,8 @@ through engine adapters.
 
 The engine is auto-detected from the metric-family prefix. Pin it with
 `--engine` when auto-detection is ambiguous or the endpoint is not the default.
+The full metric inventory and per-engine mapping live in
+[`docs/ENGINES.md`](docs/ENGINES.md).
 
 ## Build and run
 
