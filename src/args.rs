@@ -15,7 +15,7 @@ fn finite_interval(s: &str) -> Result<f64, String> {
 ///
 /// Scrapes the engine's metrics endpoint once per interval and renders a
 /// dense, plain-language status screen. Supports SGLang, vLLM, llama.cpp,
-/// TGI, TensorRT-LLM, LMDeploy and Project Maya. Nothing is persisted; the
+/// TGI, TensorRT-LLM, LMDeploy, Strata and Project Maya. Nothing is persisted; the
 /// only state is the in-memory 5s/15s/60s window.
 #[derive(Parser, Debug)]
 #[command(name = "llmtop", version, about)]

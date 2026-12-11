@@ -98,6 +98,22 @@ fn print_snapshot(d: &Derived, peaks: &derive::Peaks) -> String {
             num(m.loop_stopped)
         ));
     }
+    if let Some(s) = &d.strata {
+        let mib = |v: Option<f64>| v.map(|b| b / (1024.0 * 1024.0));
+        lines.push(format!(
+            "strata: conv {}/{} parked/slots · {}/{} MiB · evict/parks/restores {}/{}/{} · experts {}/{} · vram free {} MiB",
+            num(s.conv_parked),
+            num(s.conv_slots),
+            num(mib(s.conv_bytes)),
+            num(s.conv_budget_mib),
+            num(s.conv_evictions),
+            num(s.conv_parks),
+            num(s.conv_restores),
+            num(s.expert_slots),
+            num(s.experts),
+            num(s.vram_free_mib)
+        ));
+    }
     let l2_present = [d.l2_device, d.l2_host, d.l2_wb, d.l2_rb, d.l2_drop]
         .iter()
         .any(|v| v.is_some());

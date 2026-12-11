@@ -1199,7 +1199,45 @@ fn cache_col_kvs(d: Option<&Derived>, t: &Theme) -> Vec<Kv> {
             ),
             "tok/s served from the cache · cache misses the GPU computed",
         ));
-        if let Some(m) = &d.maya {
+        if let Some(s) = &d.strata {
+            let mib = |v: Option<f64>| v.map(|b| b / (1024.0 * 1024.0));
+            c.push(Kv::plain(
+                "conv cache",
+                format!(
+                    "{}/{} · {}/{} MiB",
+                    fmt_num(s.conv_parked),
+                    fmt_num(s.conv_slots),
+                    fmt_num(mib(s.conv_bytes)),
+                    fmt_num(s.conv_budget_mib)
+                ),
+                "parked conversations/slots · used/budget",
+            ));
+            c.push(Kv::plain(
+                "conv churn",
+                format!(
+                    "{} · {} · {}",
+                    fmt_num(s.conv_evictions),
+                    fmt_num(s.conv_parks),
+                    fmt_num(s.conv_restores)
+                ),
+                "evictions · parks · restores since start",
+            ));
+            c.push(Kv::plain(
+                "experts",
+                format!(
+                    "{}/{} · {} MiB",
+                    fmt_num(s.expert_slots),
+                    fmt_num(s.experts),
+                    fmt_num(s.expert_cache_mib)
+                ),
+                "resident/total expert slots · cache size",
+            ));
+            c.push(Kv::plain(
+                "vram free",
+                format!("{} MiB", fmt_num(s.vram_free_mib)),
+                "headroom reported by the engine",
+            ));
+        } else if let Some(m) = &d.maya {
             let hit_color = match m.vram_hit {
                 Some(v) if v < 0.5 => t.bad,
                 Some(v) if v < 0.8 => t.warn,
@@ -1547,7 +1585,9 @@ fn draw_detail(
     let b2 = block(
         t,
         "Cache",
-        Some(if d.is_some_and(|d| d.maya.is_some()) {
+        Some(if d.is_some_and(|d| d.strata.is_some()) {
+            "conversation cache and expert memory"
+        } else if d.is_some_and(|d| d.maya.is_some()) {
             "prefix-cache hits and the engine's memory tiers"
         } else if d.is_some_and(|d| d.engine_kind == EngineKind::Vllm) {
             "prefix-cache hits, preemptions and KV offload"

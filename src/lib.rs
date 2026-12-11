@@ -6,5 +6,6 @@ pub mod maya;
 pub mod metrics;
 pub mod once;
 pub mod scrape;
+pub mod strata;
 pub mod theme;
 pub mod ui;

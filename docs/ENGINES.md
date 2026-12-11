@@ -21,7 +21,9 @@ production share:
 6. **llama.cpp / Ollama** — CPU, Apple Silicon, edge. llama.cpp has a real
    Prometheus endpoint; Ollama is the friendly wrapper with no stable native
    request metrics.
-7. **Project Maya** — the owner's custom DS4/GLM/EXL3 engine, JSON `/metrics`.
+7. **Project Maya / Strata** — the owner's custom DS4/GLM/EXL3 and Qwen4 GSQ
+   engines. JSON `/metrics` with live state plus a finished-request history;
+   Strata adds a conversation cache and expert-cache counters.
 
 Other engines (TabbyAPI, ExLlamaV2, mistral.rs, MLX, MLC) are common in local
 enthusiast setups but do not expose a stable, documented request-metrics API yet.
@@ -38,6 +40,7 @@ They are roadmap candidates, not first-class adapters.
 | TensorRT-LLM | `/prometheus/metrics` | `trtllm_` Prometheus | generation/prompt tokens, request success | TTFT, TPOT, E2E, queue | running/waiting, KV utilization, cache hit |
 | LMDeploy | `/metrics` (`--enable-metrics`) | `lmdeploy:` Prometheus | generation/prompt tokens, request success | TTFT, ITL, TPOT, E2E, queue | running/waiting, GPU cache usage, prefix hit rate |
 | Maya | `/metrics` | JSON | totals, request log | synthesized TTFT/ITL/E2E from the request log | live state, expert tiers, engram, loop guard |
+| Strata | `/metrics` | JSON | totals, request log | TTFT/ITL/E2E from the request log | live state, conversation cache, expert cache |
 | Ollama | none native | community `ollama_*` exporters | exporter-dependent | exporter-dependent | loaded models |
 
 ## Mapping into LLMTop
@@ -73,6 +76,10 @@ implementation detail, not user-visible labels.
 - **LMDeploy** does not expose absolute KV token counts, only usage percentages.
 - **Maya** publishes prompt progress only at engine log intervals, so the first
   seconds of a long read can show 0 prefill even though the engine is reading.
+- **Strata** has a true `first_engine_token_s` in its request history, so TTFT
+  is real rather than a prompt-time estimate. Its JSON omits Maya's `tiers`
+  block; LLMTop shows Strata's conversation cache (`parked/slots`, bytes/budget,
+  evictions/parks/restores) and expert cache instead.
 - **Ollama** has no stable native `/metrics`; only `ollama_*` exporter output is
   understood.
 

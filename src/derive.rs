@@ -23,6 +23,22 @@ fn is_maya(s: &Sample) -> bool {
     s.simple.keys().any(|k| k.name.starts_with("maya:"))
 }
 
+fn is_strata(s: &Sample) -> bool {
+    s.simple.keys().any(|k| k.name.starts_with("strata:"))
+}
+
+/// Engines that report a live prefill rate instead of a continuously moving
+/// prompt-progress counter (Maya and Strata). Their reported rate drives the
+/// prefill graph and peak.
+fn has_reported_prefill(s: &Sample) -> bool {
+    is_maya(s) || is_strata(s)
+}
+
+fn reported_prefill(s: &Sample) -> Option<f64> {
+    s.gauge("maya:prefill_tok_s")
+        .or_else(|| s.gauge("strata:prefill_tok_s"))
+}
+
 fn fam_labeled(
     name: &'static str,
     lk: &'static str,
@@ -163,6 +179,23 @@ pub struct MayaExtra {
     pub loop_stopped: Option<f64>,
 }
 
+/// Strata's own memory story: a parked-conversation cache and an expert cache,
+/// shown in the Cache panel where Maya shows engram and expert tiers.
+#[derive(Clone, Copy, Default)]
+pub struct StrataExtra {
+    pub conv_parked: Option<f64>,
+    pub conv_slots: Option<f64>,
+    pub conv_bytes: Option<f64>,
+    pub conv_budget_mib: Option<f64>,
+    pub conv_evictions: Option<f64>,
+    pub conv_parks: Option<f64>,
+    pub conv_restores: Option<f64>,
+    pub expert_slots: Option<f64>,
+    pub experts: Option<f64>,
+    pub expert_cache_mib: Option<f64>,
+    pub vram_free_mib: Option<f64>,
+}
+
 /// Everything the UI needs for one draw: rates, quantiles, and pools
 /// computed per call, plus the graphs and stall flags from the cached
 /// per-push window scan (`History::scan`).
@@ -171,6 +204,7 @@ pub struct Derived {
     pub engine: String,
     pub engine_kind: EngineKind,
     pub maya: Option<MayaExtra>,
+    pub strata: Option<StrataExtra>,
     pub running: Option<f64>,
     pub queue: Option<f64>,
     pub decode_rate: Triple,
@@ -234,24 +268,21 @@ fn rate_triple(h: &History, pred: impl Fn(&SeriesKey) -> bool + Copy) -> Triple 
     out
 }
 
-/// Windowed mean of maya's reported read rate: the continuous prefill signal,
-/// in place of the counter deltas maya only updates at its log intervals.
-fn maya_prefill_triple(h: &History) -> Triple {
+/// Windowed mean of the engine-reported read rate (Maya and Strata): the
+/// continuous prefill signal, in place of counters they update sparsely.
+fn reported_prefill_triple(h: &History) -> Triple {
     let mut out = [None; 3];
     for (i, window) in WINDOWS.iter().enumerate() {
-        out[i] = maya_gauge_mean(h, "maya:prefill_tok_s", *window);
+        let vals: Vec<f64> = h
+            .window_entries(*window)
+            .iter()
+            .filter_map(|e| reported_prefill(&e.sample))
+            .collect();
+        if !vals.is_empty() {
+            out[i] = Some(vals.iter().sum::<f64>() / vals.len() as f64);
+        }
     }
     out
-}
-
-/// Mean of a maya gauge over one window, when any sample carried it.
-fn maya_gauge_mean(h: &History, name: &'static str, window: Duration) -> Option<f64> {
-    let vals: Vec<f64> = h
-        .window_entries(window)
-        .iter()
-        .filter_map(|e| e.sample.gauge(name))
-        .collect();
-    (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
 }
 
 fn latency_triple(h: &History, name: &'static str) -> LatencyTriple {
@@ -393,8 +424,8 @@ pub fn update_peaks(peaks: &mut Peaks, h: &History) {
         &cur.sample,
         fam_labeled(TOKENS_TOTAL, "mode", "decode"),
     ) / dt;
-    let prefill = if is_maya(&cur.sample) {
-        cur.sample.gauge("maya:prefill_tok_s").unwrap_or(0.0)
+    let prefill = if has_reported_prefill(&cur.sample) {
+        reported_prefill(&cur.sample).unwrap_or(0.0)
     } else {
         counter_rate(
             &prev.sample,
@@ -507,10 +538,10 @@ pub fn scan_window(h: &History) -> Graphs {
             continue;
         }
         decode.push_interval(&pair[0].sample, &pair[1].sample, decode_lane(), d);
-        if is_maya(&pair[1].sample) {
-            // maya's prompt-progress counter jumps only at engine log
-            // intervals; the reported read rate is the continuous signal
-            let rate = pair[1].sample.gauge("maya:prefill_tok_s").unwrap_or(0.0);
+        if has_reported_prefill(&pair[1].sample) {
+            // maya/strata report a live read rate; their prompt-progress
+            // counter only jumps at engine log intervals
+            let rate = reported_prefill(&pair[1].sample).unwrap_or(0.0);
             prefill.vals.push(rate);
             prefill.absent_old.push(false);
             prefill.absent_new.push(false);
@@ -526,10 +557,10 @@ pub fn scan_window(h: &History) -> Graphs {
         // a missing counter family stores a gap, never a measured zero:
         // the rate lanes keep their 0-on-absence convention for the stall
         // fold, while the misses plot has no such consumer
-        if is_maya(&pair[1].sample) {
-            // maya's reported read rate is the computed-prompt rate
-            // (cached prefix excluded), the same signal the misses plot wants
-            cache_misses.push(pair[1].sample.gauge("maya:prefill_tok_s"));
+        if is_maya(&pair[1].sample) || is_strata(&pair[1].sample) {
+            // maya/strata report a live read rate; their prompt-progress
+            // counter only jumps at engine log intervals
+            cache_misses.push(reported_prefill(&pair[1].sample));
         } else {
             let misses_absent = !pair[0].sample.simple.keys().any(input_lane())
                 || !pair[1].sample.simple.keys().any(input_lane());
@@ -662,6 +693,33 @@ fn maya_extra(h: &History) -> Option<MayaExtra> {
     })
 }
 
+/// Collect Strata's conversation-cache and expert-cache gauges when present.
+fn strata_extra(h: &History) -> Option<StrataExtra> {
+    let last = h.last()?;
+    let present = last
+        .sample
+        .simple
+        .keys()
+        .any(|k| k.name.starts_with("strata:conv_") || k.name.starts_with("strata:expert"));
+    if !present {
+        return None;
+    }
+    let gauge = |name: &'static str| h.gauge_pred(fam(name));
+    Some(StrataExtra {
+        conv_parked: gauge("strata:conv_parked"),
+        conv_slots: gauge("strata:conv_slots"),
+        conv_bytes: gauge("strata:conv_bytes"),
+        conv_budget_mib: gauge("strata:conv_budget_mib"),
+        conv_evictions: gauge("strata:conv_evictions"),
+        conv_parks: gauge("strata:conv_parks"),
+        conv_restores: gauge("strata:conv_restores"),
+        expert_slots: gauge("strata:expert_slots"),
+        experts: gauge("strata:experts"),
+        expert_cache_mib: gauge("strata:expert_cache_mib"),
+        vram_free_mib: gauge("strata:vram_free_mib"),
+    })
+}
+
 pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
     let last = h.last()?;
     let running = h.gauge_pred(fam("sglang:num_running_reqs"));
@@ -774,8 +832,8 @@ pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
         h,
         fam_labeled("sglang:realtime_tokens_total", "mode", "decode"),
     );
-    let prefill_rate = if is_maya(&last.sample) {
-        maya_prefill_triple(h)
+    let prefill_rate = if has_reported_prefill(&last.sample) {
+        reported_prefill_triple(h)
     } else {
         rate_triple(
             h,
@@ -826,8 +884,8 @@ pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
     // on the engine's log interval, so the 60s window is the meaningful span.
     // The engine gauge serves as fallback for exporters without the counter.
     let cache_cached = h.rate_sum(any_hit_lane(), WINDOWS[2]);
-    let cache_computed = if is_maya(&last.sample) {
-        maya_gauge_mean(h, "maya:prefill_tok_s", WINDOWS[2])
+    let cache_computed = if has_reported_prefill(&last.sample) {
+        reported_prefill_triple(h)[2]
     } else {
         h.rate_sum(input_lane(), WINDOWS[2])
     };
@@ -874,6 +932,7 @@ pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
         engine,
         engine_kind: last.sample.engine.unwrap_or(EngineKind::Sglang),
         maya: maya_extra(h),
+        strata: strata_extra(h),
         running,
         queue,
         decode_rate,

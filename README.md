@@ -6,8 +6,8 @@ memory pools and health counters, whichever engine is serving the model.
 
 LLMTop starts as a fork of [sgtop](https://github.com/mratsim/sgtop) and keeps
 its no-daemon, no-storage, single-binary design. SGLang and Project Maya were
-the first engines; vLLM, llama.cpp, TGI, TensorRT-LLM and LMDeploy are supported
-through engine adapters.
+the first engines; vLLM, llama.cpp, TGI, TensorRT-LLM, LMDeploy and Strata are
+supported through engine adapters.
 
 ## Supported engines
 
@@ -19,6 +19,7 @@ through engine adapters.
 | **TGI** | Prometheus `/metrics` | Rates from request-histogram sums, E2E/ITL/queue, prompt sizes. No TTFT |
 | **TensorRT-LLM** | `/prometheus/metrics` | Rates, TTFT/ITL/queue, KV use, cache hit (needs per-request metrics + iteration stats) |
 | **LMDeploy** | Prometheus `/metrics` with `--enable-metrics` | Rates, TTFT/ITL/queue, KV use, prefix-cache hit |
+| **Strata** | JSON `/metrics` | Rates, true TTFT from the request log, E2E/ITL, conversation cache, expert cache |
 | **Project Maya** | JSON `/metrics` | Rates, TTFT/ITL/E2E from the request log, expert/engram tiers, loop guard |
 | **Ollama** | none native | Community `ollama_*` exporters are read; stock Ollama exposes no request metrics |
 
@@ -43,6 +44,7 @@ llmtop --url http://localhost:8080 --engine llamacpp
 llmtop --url http://localhost:8000 --engine vllm --interval 1.0
 llmtop --url http://localhost:8000 --engine trtllm
 llmtop --url http://localhost:23333 --engine lmdeploy
+llmtop --url http://localhost:18451 --engine strata
 llmtop --maya --url http://127.0.0.1:8000    # legacy alias for --engine maya
 llmtop --once                                # one text snapshot, for scripts/cron
 ```
@@ -52,7 +54,7 @@ Flags:
 | Flag | Meaning |
 |---|---|
 | `--url` | Base URL of the inference server (default `http://localhost:8000`) |
-| `--engine` | `auto` (default), `sglang`, `vllm`, `llamacpp`, `tgi`, `trtllm`, `lmdeploy`, `ollama`, `maya` |
+| `--engine` | `auto` (default), `sglang`, `vllm`, `llamacpp`, `tgi`, `trtllm`, `lmdeploy`, `ollama`, `maya`, `strata` |
 | `--metrics-path` | Override the endpoint path, e.g. `/prometheus/metrics` |
 | `--model-label` | Display name when the engine does not label its metrics (llama.cpp) |
 | `--api-key` | Bearer token for endpoints that require one |
@@ -85,8 +87,9 @@ iteration stats for the running/queued/KV gauges, and maya's JSON `/metrics`.
   allocation failures and scheduler CPU, relabeled to what each engine's
   counters actually measure.
 - **Engine-specific panels.** Maya shows expert VRAM residency, RAM/SSD
-  fetches, the engram cache and loop guard. vLLM relabels preemptions and
-  aborts and shows KV-offload allocation failures.
+  fetches, the engram cache and loop guard. Strata shows its parked-conversation
+  cache, churn and expert cache. vLLM relabels preemptions and aborts and shows
+  KV-offload allocation failures.
 - **Explain screen.** `e` opens a plain-language tour of every panel.
 
 ## How it works
@@ -102,8 +105,8 @@ are engine-independent.
 
 Engine auto-detection uses metric-family prefixes (`sglang:`, `vllm:`,
 `llamacpp:`, `tgi_`, `trtllm_`, `lmdeploy:`, `ollama_`) and the JSON shape of
-maya's `/metrics`. TensorRT-LLM is tried at `/prometheus/metrics` before its JSON
-`/metrics`.
+Maya's and Strata's `/metrics` (Strata publishes `conversation_cache`). TensorRT-LLM
+is tried at `/prometheus/metrics` before its JSON `/metrics`.
 
 ## Keys
 

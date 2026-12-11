@@ -10,6 +10,7 @@ use llmtop::engine::EngineKind;
 use llmtop::history::History;
 use llmtop::metrics::parse;
 use llmtop::scrape::Shared;
+use llmtop::strata::Adapter as StrataAdapter;
 use llmtop::ui::{draw, Overlay, Ui};
 
 fn shared_with_fixture() -> Arc<Shared> {
@@ -142,6 +143,47 @@ fn shared_with_vllm() -> Arc<Shared> {
     Arc::new(shared)
 }
 
+// Strata's JSON through the adapter: conversation-cache and expert-cache rows
+// replace Maya's tiers in the Cache panel.
+fn shared_with_strata() -> Arc<Shared> {
+    let body = r#"{
+        "engine": {"model": "qwen4-35b-a3b", "version": "0.1.75.2", "expert_slots": 7104,
+                    "experts": 10240, "expert_cache_mib": 7733, "vram_free_mib": 694},
+        "live": {"state": "generating", "running": 1, "waiting": 0, "tok_s": 80.0,
+                  "generated": 500, "reused": 1000, "prompt_read": 4000},
+        "requests": [{
+            "id": "req-1", "duration_s": 9.0, "prompt_ms": 2000.0,
+            "first_engine_token_s": 2.5, "decode_ms": 6000.0, "output_tokens": 500,
+            "prompt_tokens": 4000, "reused": 1000
+        }],
+        "conversation_cache": {"slots": 4, "parked": 2, "bytes": 1048576,
+                                 "budget_mib": 1024, "evictions": 3, "parks": 10, "restores": 4},
+        "totals": {"prompt_tokens": 4000, "reused": 1000, "drafts_offered": 100,
+                    "drafts_accepted": 80}
+    }"#;
+    let mut adapter = StrataAdapter::new();
+    let shared = Shared {
+        history: Mutex::new(History::default()),
+        last_ok: Mutex::new(Some(Instant::now())),
+        last_error: Mutex::new(None),
+        paused: AtomicBool::new(false),
+        interval_ms: std::sync::atomic::AtomicU64::new(1000),
+        peaks: Mutex::new(llmtop::derive::Peaks::default()),
+        alarms: Mutex::new(llmtop::derive::Alarms::default()),
+    };
+    let mut h = shared.history.lock().unwrap();
+    let t0 = Instant::now();
+    h.push(t0, adapter.convert(body, t0).unwrap());
+    h.push(
+        t0 + std::time::Duration::from_secs(1),
+        adapter
+            .convert(body, t0 + std::time::Duration::from_secs(1))
+            .unwrap(),
+    );
+    drop(h);
+    Arc::new(shared)
+}
+
 fn render_at(cols: u16, rows: u16, overlay: Overlay) -> String {
     let shared = shared_with_fixture();
     let backend = TestBackend::new(cols, rows);
@@ -246,6 +288,41 @@ fn vllm_layout_uses_engine_labels() {
         "vLLM KV-offload row missing:\n{out}"
     );
     assert!(out.contains("KV 128k/1.0M tok"), "KV pool missing:\n{out}");
+}
+
+#[test]
+fn strata_layout_uses_cache_and_expert_rows() {
+    let shared = shared_with_strata();
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let ui = ui_default();
+    terminal.draw(|f| draw(f, &ui, &shared)).unwrap();
+    let mut out = String::new();
+    for row in 0..30 {
+        for col in 0..120 {
+            out.push(
+                terminal.backend().buffer()[(col, row)]
+                    .symbol()
+                    .chars()
+                    .next()
+                    .unwrap_or(' '),
+            );
+        }
+        out.push('\n');
+    }
+    assert!(
+        out.contains("Strata 0.1.75.2"),
+        "engine label missing:\n{out}"
+    );
+    assert!(
+        out.contains("conv cache"),
+        "conversation cache row missing:\n{out}"
+    );
+    assert!(
+        out.contains("conv churn"),
+        "conversation churn row missing:\n{out}"
+    );
+    assert!(out.contains("experts"), "expert row missing:\n{out}");
 }
 
 #[test]

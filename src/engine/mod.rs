@@ -21,6 +21,7 @@ pub enum EngineKind {
     Lmdeploy,
     Ollama,
     Maya,
+    Strata,
 }
 
 impl EngineKind {
@@ -36,6 +37,7 @@ impl EngineKind {
             EngineKind::Lmdeploy => "LMDeploy",
             EngineKind::Ollama => "Ollama",
             EngineKind::Maya => "maya",
+            EngineKind::Strata => "Strata",
         }
     }
 
@@ -66,7 +68,17 @@ impl std::fmt::Display for EngineKind {
 pub fn detect(body: &str) -> Option<EngineKind> {
     let trimmed = body.trim_start();
     if trimmed.starts_with('{') {
-        // maya's JSON /metrics carries the engine description and live state
+        // Maya and Strata both serve JSON /metrics. Strata publishes the
+        // conversation cache and pool counters; Maya carries maya_version.
+        if trimmed.contains("maya_version") || trimmed.contains("\"tiers\"") {
+            return Some(EngineKind::Maya);
+        }
+        if trimmed.contains("conversation_cache")
+            || trimmed.contains("pool_workers")
+            || trimmed.contains("prefill_stages")
+        {
+            return Some(EngineKind::Strata);
+        }
         return (trimmed.contains("\"engine\"") && trimmed.contains("\"live\""))
             .then_some(EngineKind::Maya);
     }
@@ -104,6 +116,13 @@ fn validates(kind: EngineKind, body: &str) -> bool {
             body.trim_start().starts_with('{')
                 && body.contains("\"engine\"")
                 && body.contains("\"live\"")
+                && !body.contains("conversation_cache")
+        }
+        EngineKind::Strata => {
+            body.trim_start().starts_with('{')
+                && body.contains("\"engine\"")
+                && body.contains("\"live\"")
+                && (body.contains("conversation_cache") || body.contains("pool_workers"))
         }
     }
 }
@@ -111,6 +130,7 @@ fn validates(kind: EngineKind, body: &str) -> bool {
 enum InnerAdapter {
     Sglang,
     Maya(Box<crate::maya::Adapter>),
+    Strata(Box<crate::strata::Adapter>),
     Prom(prometheus::PromAdapter),
 }
 
@@ -152,6 +172,7 @@ impl SourceAdapter {
             self.detected = Some(kind);
             self.inner = Some(match kind {
                 EngineKind::Maya => InnerAdapter::Maya(Box::new(crate::maya::Adapter::new())),
+                EngineKind::Strata => InnerAdapter::Strata(Box::new(crate::strata::Adapter::new())),
                 EngineKind::Sglang => InnerAdapter::Sglang,
                 _ => InnerAdapter::Prom(
                     prometheus::PromAdapter::new(kind).with_model_label(self.model_label.clone()),
@@ -162,6 +183,7 @@ impl SourceAdapter {
         let mut sample = match self.inner.as_mut().expect("adapter set above") {
             InnerAdapter::Sglang => crate::metrics::parse(body)?,
             InnerAdapter::Maya(adapter) => adapter.convert(body, now)?,
+            InnerAdapter::Strata(adapter) => adapter.convert(body, now)?,
             InnerAdapter::Prom(adapter) => adapter.parse(body)?,
         };
         sample.engine = self.detected;
@@ -199,6 +221,10 @@ mod tests {
         assert_eq!(
             detect(r#"{"engine": {}, "live": {}}"#),
             Some(EngineKind::Maya)
+        );
+        assert_eq!(
+            detect(r#"{"engine": {}, "live": {}, "conversation_cache": {}}"#),
+            Some(EngineKind::Strata)
         );
     }
 
