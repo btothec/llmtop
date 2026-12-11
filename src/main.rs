@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Parser;
 
-use sgtop::{args::Args, scrape, ui};
+use llmtop::{args::Args, scrape, ui};
 
 /// Rewrites a scrape or parse failure for the anyhow return: parser bails
 /// embed label values verbatim, so the printed message must carry no raw
@@ -15,7 +15,14 @@ fn safe_err(e: anyhow::Error) -> anyhow::Error {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let url = scrape::metrics_url(&args.url);
+    let config = scrape::EndpointConfig {
+        base_url: args.url.clone(),
+        metrics_path: args.metrics_path.clone(),
+        engine: args.engine_kind(),
+        model_label: args.model_label.clone(),
+        api_key: args.api_key.clone(),
+        insecure: args.insecure,
+    };
 
     if args.once {
         // the disclosure precedes the scrapes: a first-scrape failure
@@ -23,8 +30,8 @@ fn main() -> Result<()> {
         if args.insecure {
             eprintln!("\u{26a0} insecure TLS: the bearer token and metrics transit unverified");
         }
-        let mut h = sgtop::history::History::default();
-        let mut maya_adapter = sgtop::maya::Adapter::new();
+        let mut h = llmtop::history::History::default();
+        let mut session = scrape::Session::new(&config);
         // two scrapes so windows have a base for rates/quantiles
         for (i, wait) in [0.0, args.interval.clamp(0.5, 10.0)]
             .into_iter()
@@ -33,14 +40,11 @@ fn main() -> Result<()> {
             if i > 0 {
                 std::thread::sleep(Duration::from_secs_f64(wait));
             }
-            let body = scrape::fetch_once(&url, args.api_key.as_deref(), args.insecure)
-                .map_err(safe_err)?;
-            let sample =
-                scrape::parse_body(&body, args.maya, &mut maya_adapter).map_err(safe_err)?;
+            let sample = session.scrape().map_err(safe_err)?;
             h.push(Instant::now(), sample);
         }
-        let mut peaks = sgtop::derive::Peaks::default();
-        sgtop::once::print_once(&h, &mut peaks)?;
+        let mut peaks = llmtop::derive::Peaks::default();
+        llmtop::once::print_once(&h, &mut peaks)?;
         return Ok(());
     }
 
@@ -49,13 +53,7 @@ fn main() -> Result<()> {
         (args.interval.clamp(0.5, 10.0) * 1000.0) as u64,
         Ordering::Relaxed,
     );
-    scrape::spawn_scraper(
-        shared.clone(),
-        url,
-        args.api_key.clone(),
-        args.insecure,
-        args.maya,
-    );
+    scrape::spawn_scraper(shared.clone(), config);
 
     let mut terminal = ratatui::init();
     let mut ui_state = ui::Ui::new(&args);

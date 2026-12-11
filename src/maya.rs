@@ -91,7 +91,7 @@ impl Monotone {
 }
 
 /// A counter synthesized from a live rate (maya's `live.tok_s`): each scrape
-/// adds the measured rate times the scrape interval. This keeps sgtop's
+/// adds the measured rate times the scrape interval. This keeps llmtop's
 /// counter-delta machinery fed with smooth throughput even though maya
 /// reports a rate, not a cumulative token count.
 #[derive(Default)]
@@ -147,6 +147,7 @@ impl Hist {
             le: self.bounds.to_vec(),
             counts: self.counts.clone(),
             count: self.n,
+            sum: 0.0,
         }
     }
 }
@@ -155,7 +156,7 @@ impl Hist {
 ///
 /// maya reports live readings and a short finished-request history, not
 /// sglang's cumulative counters and histograms. The adapter synthesizes the
-/// counters sgtop's rates are built on (decode tokens from `live.tok_s`,
+/// counters llmtop's rates are built on (decode tokens from `live.tok_s`,
 /// prompt tokens from the engine's progress readings) and accumulates a
 /// session histogram from the requests maya keeps, so one Sample per scrape
 /// carries everything the existing dashboard and `--once` output read.
@@ -230,7 +231,7 @@ impl Adapter {
         Self::default()
     }
 
-    /// Convert one maya `/metrics` JSON body into a sgtop [`Sample`].
+    /// Convert one maya `/metrics` JSON body into a llmtop [`Sample`].
     pub fn convert(&mut self, body: &str, now: Instant) -> anyhow::Result<Sample> {
         let root: Value = serde_json::from_str(body).context("maya /metrics is not JSON")?;
         if !root.is_object() {
@@ -256,7 +257,10 @@ impl Adapter {
         let computed_cum = self.computed.add(computed_now);
         let cached_cum = self.cached.add(reused);
 
-        let mut sample = Sample::default();
+        let mut sample = Sample {
+            engine: Some(crate::engine::EngineKind::Maya),
+            ..Sample::default()
+        };
         // marks this sample as maya's, so the shared dashboard picks maya's
         // gauge-based prefill readings and extra panels
         put(&mut sample.simple, "maya:adapter", vec![], 1.0);
@@ -312,7 +316,7 @@ impl Adapter {
             cached_cum,
         );
 
-        // Session-average prefix-cache hit, the gauge sgtop falls back to
+        // Session-average prefix-cache hit, the gauge llmtop falls back to
         // while the effective-token windows have no paired delta yet.
         let prompt_tokens = number(&root, &["totals", "prompt_tokens"]);
         let reused_tokens = number(&root, &["totals", "reused"]);
@@ -485,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn converts_maya_json_to_the_metric_names_sgtop_reads() {
+    fn converts_maya_json_to_the_metric_names_llmtop_reads() {
         let mut adapter = Adapter::new();
         let t0 = Instant::now();
         let sample = adapter

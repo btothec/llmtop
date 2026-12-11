@@ -43,6 +43,10 @@ pub struct HistSeries {
     /// Cumulative counts, parallel to `le`.
     pub counts: Vec<f64>,
     pub count: u64,
+    /// Cumulative sum of observed values: engines that report token counts
+    /// as a histogram (TGI) expose no `_total` counter, and this sum's delta
+    /// is the token count per scrape interval.
+    pub sum: f64,
 }
 
 /// One scrape: simple gauge/counter series plus histogram families.
@@ -50,6 +54,9 @@ pub struct HistSeries {
 pub struct Sample {
     pub simple: BTreeMap<SeriesKey, f64>,
     pub hist: BTreeMap<SeriesKey, HistSeries>,
+    /// Which inference engine produced this sample; None means the sglang
+    /// text exporter (the historical default).
+    pub engine: Option<crate::engine::EngineKind>,
 }
 
 impl Sample {
@@ -65,6 +72,7 @@ impl Sample {
 struct HistBuilder {
     buckets: Vec<(f64, f64)>,
     count: u64,
+    sum: f64,
 }
 
 /// Maximum number of series (simple + histogram families combined) accepted
@@ -197,8 +205,9 @@ pub fn parse(body: &str) -> anyhow::Result<Sample> {
                         b.buckets.push((le, value));
                     }
                 }
-                // _sum is parsed and discarded: mean latency is not displayed
-                1 => {}
+                // _sum is the cumulative observation total: retained for
+                // engines that publish token counts as histograms only
+                1 => b.sum = value,
                 _ => b.count = value.max(0.0) as u64,
             }
         } else {
@@ -227,12 +236,17 @@ pub fn parse(body: &str) -> anyhow::Result<Sample> {
                     le,
                     counts,
                     count: b.count,
+                    sum: b.sum,
                 },
             )
         })
         .collect();
 
-    Ok(Sample { simple, hist })
+    Ok(Sample {
+        simple,
+        hist,
+        engine: None,
+    })
 }
 
 /// Returns the byte offset of the `}` that closes the label block whose

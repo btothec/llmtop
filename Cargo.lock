@@ -480,6 +480,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "llmtop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossterm",
+ "ratatui",
+ "rustls",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -745,19 +758,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "sgtop"
-version = "0.2.0-maya"
-dependencies = [
- "anyhow",
- "clap",
- "crossterm",
- "ratatui",
- "rustls",
- "serde_json",
- "ureq",
 ]
 
 [[package]]

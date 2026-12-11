@@ -1,5 +1,7 @@
 use clap::Parser;
 
+use crate::engine::EngineKind;
+
 fn finite_interval(s: &str) -> Result<f64, String> {
     let v: f64 = s.parse().map_err(|_| format!("invalid number: {s}"))?;
     if v.is_finite() {
@@ -9,25 +11,37 @@ fn finite_interval(s: &str) -> Result<f64, String> {
     }
 }
 
-/// btop-style live TUI for a sglang inference server.
+/// btop-style live TUI for local LLM inference engines.
 ///
-/// Scrapes the sglang /metrics endpoint once per interval and renders a
-/// dense, plain-language status screen. Nothing is persisted; the only
-/// state is the in-memory 5s/15s/60s window.
+/// Scrapes the engine's metrics endpoint once per interval and renders a
+/// dense, plain-language status screen. Supports SGLang, vLLM, llama.cpp,
+/// TGI, TensorRT-LLM, LMDeploy and Project Maya. Nothing is persisted; the
+/// only state is the in-memory 5s/15s/60s window.
 #[derive(Parser, Debug)]
-#[command(name = "sgtop", version, about)]
+#[command(name = "llmtop", version, about)]
 pub struct Args {
-    /// Base URL of the sglang server (default: sglang's default port).
-    #[arg(long, default_value = "http://localhost:30000")]
+    /// Base URL of the inference server (default: vLLM's default port).
+    #[arg(long, default_value = "http://localhost:8000")]
     pub url: String,
+
+    /// Engine to read. Auto-detected from the metrics endpoint by default.
+    #[arg(long, value_enum, default_value_t = EngineKind::Auto)]
+    pub engine: EngineKind,
+
+    /// Path of the metrics endpoint, when it is not the engine's default.
+    #[arg(long)]
+    pub metrics_path: Option<String>,
+
+    /// Display name for the model, when the engine does not label its metrics.
+    #[arg(long)]
+    pub model_label: Option<String>,
 
     /// Bearer token, if the server was started with --api-key.
     #[arg(long)]
     pub api_key: Option<String>,
 
-    /// Read maya's JSON /metrics (Project Maya) instead of sglang's
-    /// Prometheus text exposition. The base URL still points at the server.
-    #[arg(long)]
+    /// Legacy alias for --engine maya.
+    #[arg(long, hide = true)]
     pub maya: bool,
 
     /// Accept invalid/self-signed TLS certificates (homelab proxies).
@@ -49,4 +63,15 @@ pub struct Args {
     /// Print one text snapshot and exit (for scripts/logs).
     #[arg(long)]
     pub once: bool,
+}
+
+impl Args {
+    /// Effective engine: --maya still pins maya for older launch scripts.
+    pub fn engine_kind(&self) -> EngineKind {
+        if self.maya {
+            EngineKind::Maya
+        } else {
+            self.engine
+        }
+    }
 }

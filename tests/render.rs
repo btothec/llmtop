@@ -5,10 +5,12 @@ use std::time::Instant;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
-use sgtop::history::History;
-use sgtop::metrics::parse;
-use sgtop::scrape::Shared;
-use sgtop::ui::{draw, Overlay, Ui};
+use llmtop::engine::prometheus::PromAdapter;
+use llmtop::engine::EngineKind;
+use llmtop::history::History;
+use llmtop::metrics::parse;
+use llmtop::scrape::Shared;
+use llmtop::ui::{draw, Overlay, Ui};
 
 fn shared_with_fixture() -> Arc<Shared> {
     let body = std::fs::read_to_string(concat!(
@@ -22,12 +24,12 @@ fn shared_with_fixture() -> Arc<Shared> {
         last_error: Mutex::new(None),
         paused: AtomicBool::new(false),
         interval_ms: std::sync::atomic::AtomicU64::new(1000),
-        peaks: Mutex::new(sgtop::derive::Peaks {
+        peaks: Mutex::new(llmtop::derive::Peaks {
             decode: Some(402.0),
             prefill: Some(812.0),
             decode_single: Some(134.0),
         }),
-        alarms: Mutex::new(sgtop::derive::Alarms::default()),
+        alarms: Mutex::new(llmtop::derive::Alarms::default()),
     };
     let mut h = shared.history.lock().unwrap();
     // two samples one scrape apart, the second with a distinct decode
@@ -55,8 +57,8 @@ fn shared_with_bodies(bodies: &[String]) -> Arc<Shared> {
         last_error: Mutex::new(None),
         paused: AtomicBool::new(false),
         interval_ms: std::sync::atomic::AtomicU64::new(1000),
-        peaks: Mutex::new(sgtop::derive::Peaks::default()),
-        alarms: Mutex::new(sgtop::derive::Alarms::default()),
+        peaks: Mutex::new(llmtop::derive::Peaks::default()),
+        alarms: Mutex::new(llmtop::derive::Alarms::default()),
     };
     let mut h = shared.history.lock().unwrap();
     let t0 = Instant::now();
@@ -98,10 +100,10 @@ fn shared_with_maya() -> Arc<Shared> {
         last_error: Mutex::new(None),
         paused: AtomicBool::new(false),
         interval_ms: std::sync::atomic::AtomicU64::new(1000),
-        peaks: Mutex::new(sgtop::derive::Peaks::default()),
-        alarms: Mutex::new(sgtop::derive::Alarms::default()),
+        peaks: Mutex::new(llmtop::derive::Peaks::default()),
+        alarms: Mutex::new(llmtop::derive::Alarms::default()),
     };
-    let mut adapter = sgtop::maya::Adapter::new();
+    let mut adapter = llmtop::maya::Adapter::new();
     let mut h = shared.history.lock().unwrap();
     let t0 = Instant::now();
     h.push(t0, adapter.convert(&body(100.0), t0).unwrap());
@@ -110,6 +112,31 @@ fn shared_with_maya() -> Arc<Shared> {
         adapter
             .convert(&body(120.0), t0 + std::time::Duration::from_secs(1))
             .unwrap(),
+    );
+    drop(h);
+    Arc::new(shared)
+}
+
+// vLLM's native Prometheus fixture through the adapter: the dashboard must
+// show the engine, its KV pool and vLLM's relabeled health counters.
+fn shared_with_vllm() -> Arc<Shared> {
+    let body = include_str!("fixtures/vllm_live.txt");
+    let adapter = PromAdapter::new(EngineKind::Vllm);
+    let shared = Shared {
+        history: Mutex::new(History::default()),
+        last_ok: Mutex::new(Some(Instant::now())),
+        last_error: Mutex::new(None),
+        paused: AtomicBool::new(false),
+        interval_ms: std::sync::atomic::AtomicU64::new(1000),
+        peaks: Mutex::new(llmtop::derive::Peaks::default()),
+        alarms: Mutex::new(llmtop::derive::Alarms::default()),
+    };
+    let mut h = shared.history.lock().unwrap();
+    let t0 = Instant::now();
+    h.push(t0, adapter.parse(body).unwrap());
+    h.push(
+        t0 + std::time::Duration::from_secs(1),
+        adapter.parse(body).unwrap(),
     );
     drop(h);
     Arc::new(shared)
@@ -136,8 +163,11 @@ fn render_at(cols: u16, rows: u16, overlay: Overlay) -> String {
 }
 
 fn ui_default() -> Ui {
-    Ui::new(&sgtop::args::Args {
+    Ui::new(&llmtop::args::Args {
         url: "http://localhost:30000".into(),
+        engine: llmtop::engine::EngineKind::Auto,
+        metrics_path: None,
+        model_label: None,
         api_key: None,
         maya: false,
         insecure: false,
@@ -187,6 +217,38 @@ fn maya_layout_shows_expert_tiers_and_no_token_pools() {
 }
 
 #[test]
+fn vllm_layout_uses_engine_labels() {
+    let shared = shared_with_vllm();
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let ui = ui_default();
+    terminal.draw(|f| draw(f, &ui, &shared)).unwrap();
+    let mut out = String::new();
+    for row in 0..30 {
+        for col in 0..120 {
+            out.push(
+                terminal.backend().buffer()[(col, row)]
+                    .symbol()
+                    .chars()
+                    .next()
+                    .unwrap_or(' '),
+            );
+        }
+        out.push('\n');
+    }
+    assert!(out.contains("vLLM"), "engine label missing:\n{out}");
+    assert!(
+        out.contains("preempt/s"),
+        "vLLM health label missing:\n{out}"
+    );
+    assert!(
+        out.contains("offload wb\u{b7}rb"),
+        "vLLM KV-offload row missing:\n{out}"
+    );
+    assert!(out.contains("KV 128k/1.0M tok"), "KV pool missing:\n{out}");
+}
+
+#[test]
 fn maya_explain_overlay_names_the_engine() {
     let shared = shared_with_maya();
     let backend = TestBackend::new(120, 40);
@@ -223,7 +285,7 @@ fn maya_explain_overlay_names_the_engine() {
 fn full_layout_renders_key_panels() {
     // 120x30
     let out = render_at(120, 30, Overlay::None);
-    assert!(out.contains("sgtop"), "header missing");
+    assert!(out.contains("llmtop"), "header missing");
     assert!(out.contains("glm-5.3-flash"), "model missing");
     assert!(out.contains("RUNNING"), "hero missing");
     // hero rework: running | queue | token/s | time-to-first-token |
@@ -374,9 +436,9 @@ fn alarm_rows_collapse_while_quiet_and_fire_full() {
 
     // the same fixture with the retraction channel latched: its row returns
     let shared = shared_with_fixture();
-    *shared.alarms.lock().unwrap() = sgtop::derive::Alarms {
+    *shared.alarms.lock().unwrap() = llmtop::derive::Alarms {
         retraction: true,
-        ..sgtop::derive::Alarms::default()
+        ..llmtop::derive::Alarms::default()
     };
     let backend = TestBackend::new(120, 30);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -408,7 +470,7 @@ fn alarm_rows_collapse_while_quiet_and_fire_full() {
 fn compact_layout_renders_at_quarter_screen() {
     // 96x14
     let out = render_at(96, 14, Overlay::None);
-    assert!(out.contains("sgtop"));
+    assert!(out.contains("llmtop"));
     assert!(out.contains("RUNNING") || out.contains("running"));
     // compact collapses the subtitle lines but keeps hero + graph + latency
     assert!(out.contains("p50"));
@@ -650,8 +712,8 @@ fn cold_start_frame_renders_a_stable_zero_state() {
             last_error: Mutex::new(None),
             paused: AtomicBool::new(false),
             interval_ms: std::sync::atomic::AtomicU64::new(1000),
-            peaks: Mutex::new(sgtop::derive::Peaks::default()),
-            alarms: Mutex::new(sgtop::derive::Alarms::default()),
+            peaks: Mutex::new(llmtop::derive::Peaks::default()),
+            alarms: Mutex::new(llmtop::derive::Alarms::default()),
         })
     };
     let render = |cols: u16, rows: u16, shared: &Arc<Shared>| {
@@ -682,7 +744,7 @@ fn cold_start_frame_renders_a_stable_zero_state() {
         "the zero state must render identically every frame"
     );
 
-    assert!(first.contains("sgtop"), "header missing:\n{first}");
+    assert!(first.contains("llmtop"), "header missing:\n{first}");
     assert!(first.contains("Engine status"), "hero frame missing");
     assert!(first.contains("Latency"), "latency panel missing");
     assert!(first.contains("Peaks"), "peaks panel missing");

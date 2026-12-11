@@ -1,9 +1,9 @@
 [package]
-name = "sgtop"
-version = "0.2.0-maya"
+name = "llmtop"
+version = "0.1.0"
 edition = "2021"
-description = "btop-style live TUI for a sglang inference server"
-license = "MIT"
+description = "btop-style live TUI for local LLM inference engines"
+license = "GPL-3.0"
 
 [dependencies]
 ratatui = "0.29"

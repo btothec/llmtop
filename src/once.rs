@@ -1,6 +1,7 @@
 use anyhow::Result;
 
 use crate::derive::{self, Derived, WIN_LABELS};
+use crate::engine::EngineKind;
 use crate::history::History;
 
 /// One-shot text snapshot for scripts, cron logs, and parser verification.
@@ -46,8 +47,7 @@ fn print_snapshot(d: &Derived, peaks: &derive::Peaks) -> String {
     let f = d.window_focus;
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
-        "{} {} ({}) — running {} · queue {} · pools: {}",
-        if d.maya.is_some() { "maya" } else { "sglang" },
+        "llmtop {} ({}) — running {} · queue {} · pools: {}",
         crate::scrape::sanitize_for_terminal(&d.model),
         crate::scrape::sanitize_for_terminal(&d.engine),
         num(d.running),
@@ -101,11 +101,19 @@ fn print_snapshot(d: &Derived, peaks: &derive::Peaks) -> String {
     let l2_present = [d.l2_device, d.l2_host, d.l2_wb, d.l2_rb, d.l2_drop]
         .iter()
         .any(|v| v.is_some());
-    if d.maya.is_none() && l2_present {
+    if d.engine_kind == EngineKind::Sglang && l2_present {
         lines.push(format!(
             "l2: dev {} · host {} · wb {} tok/s · rb {} tok/s · drop {} tok/s",
             pct(d.l2_device),
             pct(d.l2_host),
+            num(d.l2_wb),
+            num(d.l2_rb),
+            num(d.l2_drop)
+        ));
+    }
+    if d.engine_kind == EngineKind::Vllm {
+        lines.push(format!(
+            "offload: wb {} B/s · rb {} B/s · alloc fail/s {}",
             num(d.l2_wb),
             num(d.l2_rb),
             num(d.l2_drop)
@@ -118,18 +126,30 @@ fn print_snapshot(d: &Derived, peaks: &derive::Peaks) -> String {
         pk(peaks.decode_single)
     ));
     let s = d.stalls[f];
+    let health = match d.engine_kind {
+        EngineKind::Sglang => format!(
+            " · evict/s {} · retract/s {} · 503/s {}",
+            num(d.evict_rate),
+            num(d.retract_rate),
+            num(d.http_503_rate)
+        ),
+        EngineKind::Vllm => format!(
+            " · preempt/s {} · abort/s {} · 5xx/s {}",
+            num(d.evict_rate),
+            num(d.retract_rate),
+            num(d.http_503_rate)
+        ),
+        _ => String::new(),
+    };
     lines.push(format!(
-        "stalls: {} × {:.1}s in {} · evict/s {} · retract/s {} · 503/s {}",
+        "stalls: {} × {:.1}s in {}{health}",
         s.count,
         if s.count > 0 {
             s.seconds / s.count as f64
         } else {
             0.0
         },
-        WIN_LABELS[f],
-        num(d.evict_rate),
-        num(d.retract_rate),
-        num(d.http_503_rate)
+        WIN_LABELS[f]
     ));
     lines.join("\n")
 }

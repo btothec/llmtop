@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::engine::{EngineKind, SourceAdapter};
 use crate::history::History;
-use crate::metrics;
+use crate::metrics::Sample;
 
 pub struct Shared {
     pub history: Mutex<History>,
@@ -111,20 +112,35 @@ mod danger {
     }
 }
 
-/// Normalize a user-supplied base URL into a full /metrics URL.
+/// Normalize a user-supplied base URL into the engine's default /metrics URL.
 pub fn metrics_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with("/metrics") {
-        base.to_string()
-    } else {
-        format!("{base}/metrics")
-    }
+    build_urls(base, None, EngineKind::Auto)[0].clone()
 }
 
-/// True when a scrape body is a JSON object: maya's `/metrics` speaks JSON,
-/// and parsing it as Prometheus text would silently yield an empty sample.
-pub fn looks_like_json(body: &str) -> bool {
-    body.trim_start().starts_with('{')
+/// Candidate metrics URLs for an engine and an optional explicit path. A URL
+/// that already names a metrics path is used verbatim; TensorRT-LLM gets its
+/// Prometheus endpoint before the JSON iteration-stats one.
+pub fn build_urls(base: &str, metrics_path: Option<&str>, engine: EngineKind) -> Vec<String> {
+    let base = base.trim_end_matches('/');
+    if let Some(path) = metrics_path {
+        return vec![format!("{base}{}", normalize_path(path))];
+    }
+    if base.ends_with("/metrics") || base.ends_with("/prometheus/metrics") {
+        return vec![base.to_string()];
+    }
+    engine
+        .metrics_paths()
+        .iter()
+        .map(|path| format!("{base}{path}"))
+        .collect()
+}
+
+fn normalize_path(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
 }
 
 /// Upper bound, in visible characters, of a display-bound error message.
@@ -141,7 +157,7 @@ const MAX_ERROR_CHARS: usize = 256;
 ///
 /// ```
 /// // an injected escape sequence renders as notation, sending no bytes
-/// assert_eq!(sgtop::scrape::sanitize_for_terminal("a\u{1b}[2Jb"), "a\\x1b[2Jb");
+/// assert_eq!(llmtop::scrape::sanitize_for_terminal("a\u{1b}[2Jb"), "a\\x1b[2Jb");
 /// ```
 pub fn sanitize_for_terminal(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len().min(MAX_ERROR_CHARS));
@@ -163,77 +179,113 @@ pub fn sanitize_for_terminal(msg: &str) -> String {
     out
 }
 
-pub fn fetch_once(url: &str, api_key: Option<&str>, insecure: bool) -> Result<String> {
-    let agent = agent(insecure, Duration::from_secs(5));
-    fetch(&agent, url, api_key)
+/// Everything needed to reach one inference server.
+#[derive(Clone, Debug)]
+pub struct EndpointConfig {
+    pub base_url: String,
+    pub metrics_path: Option<String>,
+    pub engine: EngineKind,
+    pub model_label: Option<String>,
+    pub api_key: Option<String>,
+    pub insecure: bool,
 }
 
-/// Convert one scrape body with the mode's parser. In sglang mode a JSON
-/// body (maya's `/metrics`) is a clear operator error, not an empty scrape.
-pub fn parse_body(
-    body: &str,
-    maya: bool,
-    adapter: &mut crate::maya::Adapter,
-) -> Result<metrics::Sample> {
-    if maya {
-        adapter.convert(body, Instant::now())
-    } else if looks_like_json(body) {
-        Err(anyhow::anyhow!(
-            "this endpoint returns JSON (maya /metrics); rerun with --maya"
-        ))
-    } else {
-        metrics::parse(body)
+impl EndpointConfig {
+    pub fn new(base_url: &str, engine: EngineKind) -> Self {
+        Self {
+            base_url: base_url.to_string(),
+            metrics_path: None,
+            engine,
+            model_label: None,
+            api_key: None,
+            insecure: false,
+        }
     }
 }
 
-pub fn spawn_scraper(
-    shared: Arc<Shared>,
-    url: String,
+/// One scrape session: tries the engine's candidate endpoints until one
+/// answers with recognizable metrics, then sticks to it. The adapter is
+/// stateful (maya's counters, the chosen engine), so both the TUI scraper and
+/// `--once` own one session.
+pub struct Session {
+    agent: ureq::Agent,
+    urls: Vec<String>,
+    active: usize,
+    adapter: SourceAdapter,
     api_key: Option<String>,
-    insecure: bool,
-    maya: bool,
-) {
-    let agent = agent(insecure, Duration::from_secs(5));
-    let mut adapter = crate::maya::Adapter::new();
+}
+
+impl Session {
+    pub fn new(config: &EndpointConfig) -> Self {
+        Self {
+            agent: agent(config.insecure, Duration::from_secs(5)),
+            urls: build_urls(
+                &config.base_url,
+                config.metrics_path.as_deref(),
+                config.engine,
+            ),
+            active: 0,
+            adapter: SourceAdapter::new(config.engine, config.model_label.clone()),
+            api_key: config.api_key.clone(),
+        }
+    }
+
+    pub fn scrape(&mut self) -> Result<Sample> {
+        if self.adapter.detected.is_some() {
+            let url = self.urls[self.active].clone();
+            let body = fetch(&self.agent, &url, self.api_key.as_deref())?;
+            return self.adapter.parse(&body, Instant::now());
+        }
+
+        let mut last_err = None;
+        for i in 0..self.urls.len() {
+            let url = self.urls[i].clone();
+            match fetch(&self.agent, &url, self.api_key.as_deref()) {
+                Ok(body) => match self.adapter.parse(&body, Instant::now()) {
+                    Ok(sample) => {
+                        self.active = i;
+                        return Ok(sample);
+                    }
+                    Err(e) => last_err = Some(e),
+                },
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no metrics endpoint answered")))
+    }
+}
+
+pub fn spawn_scraper(shared: Arc<Shared>, config: EndpointConfig) {
+    let mut session = Session::new(&config);
     std::thread::spawn(move || loop {
         if !shared.paused.load(Ordering::Relaxed) {
-            match fetch(&agent, &url, api_key.as_deref()) {
-                Ok(body) => {
-                    let parsed = parse_body(&body, maya, &mut adapter);
-                    match parsed {
-                        // a rejected payload (e.g. series cap) leaves history and peaks
-                        // untouched so the UI goes stale under the error banner
-                        Ok(sample) => {
-                            if let Ok(mut h) = shared.history.lock() {
-                                h.push(Instant::now(), sample);
-                            }
-                            if let Ok(mut p) = shared.peaks.lock() {
-                                if let Ok(h) = shared.history.lock() {
-                                    crate::derive::update_peaks(&mut p, &h);
-                                }
-                            }
-                            if let Ok(mut a) = shared.alarms.lock() {
-                                if let Ok(h) = shared.history.lock() {
-                                    crate::derive::update_alarms(&mut a, &h);
-                                }
-                            }
-                            if let Ok(mut t) = shared.last_ok.lock() {
-                                *t = Some(Instant::now());
-                            }
-                            if let Ok(mut e) = shared.last_error.lock() {
-                                *e = None;
-                            }
+            match session.scrape() {
+                // a rejected payload (e.g. series cap) leaves history and peaks
+                // untouched so the UI goes stale under the error banner
+                Ok(sample) => {
+                    if let Ok(mut h) = shared.history.lock() {
+                        h.push(Instant::now(), sample);
+                    }
+                    if let Ok(mut p) = shared.peaks.lock() {
+                        if let Ok(h) = shared.history.lock() {
+                            crate::derive::update_peaks(&mut p, &h);
                         }
-                        Err(e) => {
-                            // the message may embed hostile label values
-                            // (series keys render verbatim in parser bails)
-                            if let Ok(mut slot) = shared.last_error.lock() {
-                                *slot = Some(sanitize_for_terminal(&format!("{e:#}")));
-                            }
+                    }
+                    if let Ok(mut a) = shared.alarms.lock() {
+                        if let Ok(h) = shared.history.lock() {
+                            crate::derive::update_alarms(&mut a, &h);
                         }
+                    }
+                    if let Ok(mut t) = shared.last_ok.lock() {
+                        *t = Some(Instant::now());
+                    }
+                    if let Ok(mut e) = shared.last_error.lock() {
+                        *e = None;
                     }
                 }
                 Err(e) => {
+                    // the message may embed hostile label values
+                    // (series keys render verbatim in parser bails)
                     if let Ok(mut slot) = shared.last_error.lock() {
                         *slot = Some(sanitize_for_terminal(&format!("{e:#}")));
                     }

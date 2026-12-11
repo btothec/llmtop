@@ -12,6 +12,7 @@ use ratatui::Frame;
 
 use crate::args::Args;
 use crate::derive::{Derived, WIN_LABELS};
+use crate::engine::EngineKind;
 use crate::scrape::Shared;
 use crate::theme::{usage_color, Theme, THEMES};
 
@@ -56,7 +57,7 @@ impl Ui {
             window_focus: 2,
             paused_since: None,
             insecure: args.insecure,
-            maya: args.maya,
+            maya: args.engine_kind() == EngineKind::Maya,
             overlay: Overlay::None,
             scroll: 0,
             interval: args.interval.clamp(0.5, 10.0),
@@ -299,7 +300,7 @@ fn draw_header(
     age: Option<Duration>,
 ) {
     let mut spans = vec![Span::styled(
-        " sgtop",
+        " llmtop",
         Style::new().fg(t.accent).add_modifier(Modifier::BOLD),
     )];
     if let Some(d) = d {
@@ -1234,28 +1235,46 @@ fn cache_col_kvs(d: Option<&Derived>, t: &Theme) -> Vec<Kv> {
                 "n-gram memory lookups served from the host cache, rows held/capacity",
             ));
         } else {
-            c.push(Kv::colored(
-                "evictions/s",
-                fmt_num(d.evict_rate),
-                "device KV cache slots freed to make room",
-                trouble_color(t, d.evict_rate),
-            ));
-            c.push(Kv::plain(
-                "l2 dev\u{b7}host",
-                format!("{} · {}", fmt_pct(d.l2_device), fmt_pct(d.l2_host)),
-                "prompt portions served from GPU / host RAM",
-            ));
-            c.push(Kv::plain(
-                "l2 wb\u{b7}rb",
-                format!("{} · {}", fmt_num(d.l2_wb), fmt_num(d.l2_rb)),
-                "tokens/s written to / read back from host tier",
-            ));
-            c.push(Kv::colored(
-                "l2 drop/s",
-                fmt_num(d.l2_drop),
-                "device tokens destroyed without a host backup",
-                trouble_color(t, d.l2_drop),
-            ));
+            if matches!(d.engine_kind, EngineKind::Sglang | EngineKind::Vllm) {
+                let evict_label = match d.engine_kind {
+                    EngineKind::Vllm => "preempt/s",
+                    _ => "evictions/s",
+                };
+                c.push(Kv::colored(
+                    evict_label,
+                    fmt_num(d.evict_rate),
+                    "KV slots freed to make room (preemptions on vLLM)",
+                    trouble_color(t, d.evict_rate),
+                ));
+            }
+            if d.engine_kind == EngineKind::Sglang {
+                c.push(Kv::plain(
+                    "l2 dev\u{b7}host",
+                    format!("{} · {}", fmt_pct(d.l2_device), fmt_pct(d.l2_host)),
+                    "prompt portions served from GPU / host RAM",
+                ));
+            }
+            if matches!(d.engine_kind, EngineKind::Sglang | EngineKind::Vllm) {
+                c.push(Kv::plain(
+                    if d.engine_kind == EngineKind::Vllm {
+                        "offload wb\u{b7}rb"
+                    } else {
+                        "l2 wb\u{b7}rb"
+                    },
+                    format!("{} · {}", fmt_num(d.l2_wb), fmt_num(d.l2_rb)),
+                    "written to / read back from the host tier",
+                ));
+                let drop_label = match d.engine_kind {
+                    EngineKind::Vllm => "alloc fail/s",
+                    _ => "l2 drop/s",
+                };
+                c.push(Kv::colored(
+                    drop_label,
+                    fmt_num(d.l2_drop),
+                    "device tokens destroyed or offload allocation failed",
+                    trouble_color(t, d.l2_drop),
+                ));
+            }
         }
     }
     c
@@ -1293,38 +1312,67 @@ fn health_col_kvs(
             scol,
         ));
         // binary sglang alarm channels: maya does not export them, so their
-        // quiet summary would claim a check that was never made
+        // quiet summary would claim a check that was never made. vLLM's
+        // closest counters are relabeled to what they actually measure.
+        let (retract_label, retract_gloss) = match d.engine_kind {
+            EngineKind::Vllm => ("abort/s", "requests the client cancelled"),
+            _ => (
+                "retractions/s",
+                "requests restarted mid-answer — the worst kind",
+            ),
+        };
+        let http_label = match d.engine_kind {
+            EngineKind::Vllm => "5xx/s",
+            _ => "503/s",
+        };
+        let drop_label = match d.engine_kind {
+            EngineKind::Vllm => "alloc fail/s",
+            _ => "l2 drop/s",
+        };
+        let binary_channels = matches!(d.engine_kind, EngineKind::Sglang | EngineKind::Vllm);
         let mut quiet: Vec<&str> = Vec::new();
-        if d.maya.is_none() {
+        if d.maya.is_none() && binary_channels {
             if alarms.retraction {
                 h.push(Kv::colored(
-                    "retractions/s",
+                    retract_label,
                     fmt_num(d.retract_rate),
-                    "requests restarted mid-answer — the worst kind",
+                    retract_gloss,
                     trouble_color(t, d.retract_rate),
                 ));
             } else {
-                quiet.push("retraction");
+                quiet.push(if d.engine_kind == EngineKind::Vllm {
+                    "abort"
+                } else {
+                    "retraction"
+                });
             }
             if alarms.http_503 {
                 h.push(Kv::colored(
-                    "503/s",
+                    http_label,
                     fmt_num(d.http_503_rate),
                     "requests refused outright",
                     trouble_color(t, d.http_503_rate),
                 ));
             } else {
-                quiet.push("503");
+                quiet.push(if d.engine_kind == EngineKind::Vllm {
+                    "5xx"
+                } else {
+                    "503"
+                });
             }
             if alarms.l2_drop {
                 h.push(Kv::colored(
-                    "l2 drop/s",
+                    drop_label,
                     fmt_num(d.l2_drop),
-                    "device tokens destroyed without a host backup",
+                    "device tokens destroyed or offload allocation failed",
                     trouble_color(t, d.l2_drop),
                 ));
             } else {
-                quiet.push("l2 drop");
+                quiet.push(if d.engine_kind == EngineKind::Vllm {
+                    "alloc"
+                } else {
+                    "l2 drop"
+                });
             }
         }
         if !quiet.is_empty() {
@@ -1344,19 +1392,27 @@ fn health_col_kvs(
                 trouble_color(t, m.loop_detected),
             ));
         } else {
-            h.push(Kv::plain(
-                "cpu cores/s",
-                format!(
-                    "{:.1}/{:.1}/{:.1}",
-                    d.cpu_tokenizer.unwrap_or(0.0),
-                    d.cpu_detokenizer.unwrap_or(0.0),
-                    d.cpu_scheduler.unwrap_or(0.0)
-                ),
-                "",
-            ));
-            h.push(Kv::gloss_only(
-                "tokenizer · detokenizer · scheduler".to_string(),
-            ));
+            if d.engine_kind == EngineKind::Vllm {
+                h.push(Kv::plain(
+                    "sched compute/s",
+                    format!("{:.1}", d.cpu_scheduler.unwrap_or(0.0)),
+                    "seconds of CPU the scheduler spent per second",
+                ));
+            } else if d.engine_kind == EngineKind::Sglang {
+                h.push(Kv::plain(
+                    "cpu cores/s",
+                    format!(
+                        "{:.1}/{:.1}/{:.1}",
+                        d.cpu_tokenizer.unwrap_or(0.0),
+                        d.cpu_detokenizer.unwrap_or(0.0),
+                        d.cpu_scheduler.unwrap_or(0.0)
+                    ),
+                    "",
+                ));
+                h.push(Kv::gloss_only(
+                    "tokenizer · detokenizer · scheduler".to_string(),
+                ));
+            }
         }
     }
     h
@@ -1493,8 +1549,12 @@ fn draw_detail(
         "Cache",
         Some(if d.is_some_and(|d| d.maya.is_some()) {
             "prefix-cache hits and the engine's memory tiers"
-        } else {
+        } else if d.is_some_and(|d| d.engine_kind == EngineKind::Vllm) {
+            "prefix-cache hits, preemptions and KV offload"
+        } else if d.is_some_and(|d| d.engine_kind == EngineKind::Sglang) {
             "prefix-cache hits, traffic and the L2 tiers"
+        } else {
+            "prefix-cache hits the engine reports"
         }),
     );
     let c = cache_col_kvs(d, t);
@@ -1518,7 +1578,7 @@ fn draw_detail(
     );
     f.render_widget(b3, cols[2]);
 
-    let b4 = block(t, "Peaks", Some("since sgtop started"));
+    let b4 = block(t, "Peaks", Some("since llmtop started"));
     let inner4 = b4.inner(cols[3]);
     let l4 = peaks_col_lines(&peaks, t)
         .into_iter()
@@ -1727,7 +1787,7 @@ fn draw_explain(f: &mut Frame, ui: &Ui, t: &Theme, area: Rect) {
     section("Time between tokens (ITL)", "Once words are flowing, ITL is the rhythm: the time between one word and the next. Steady and small means the text streams smoothly; spikes are why text sometimes freezes then jumps — usually a new request's prompt being processed in the middle of your answer.\n\nThe decode graph draws a second line for the single-stream speed: total writing speed divided by how many answers are being written at once. When that line dips while a prefill burst rides the same graph, everyone's stream briefly froze.", &mut lines);
     section("p50 / p95 / p99", "p50 is a typical request. p95 is the experience of the unluckiest 1-in-20. p99 is the worst moments. If p50 is fine but p95 is bad, most people are happy but some are having a bad time — that gap is the number to watch.\n\nThe latency row plots first-token wait (TTFT, its p95 shaded) next to the cache-miss rate: computed prompt tokens per second, the prompt text the prefix cache did not hold. Queue time isolates congestion — how long requests waited for their turn — while end-to-end latency also grows with the work itself, so it stays out of the plots (once-mode still prints it).", &mut lines);
     section("Waiting (QUEUE)", "QUEUE counts requests that arrived but have not started. A short, spiky line is normal; a tall, flat line means the server is overloaded and everyone's wait grows. The latency table's queue row shows how long they waited.", &mut lines);
-    section("Peaks", "The Peak box holds the highest rates seen since sgtop started: the busiest decode moment, the biggest prefill burst, and single — the fastest one stream has ever moved (total decode speed divided by how many requests were sharing it).", &mut lines);
+    section("Peaks", "The Peak box holds the highest rates seen since llmtop started: the busiest decode moment, the biggest prefill burst, and single — the fastest one stream has ever moved (total decode speed divided by how many requests were sharing it).", &mut lines);
     section("Memory pools", "The model keeps working memory for every conversation in progress (KV), and optionally for alternative memory types (mamba, SWA). At 100% a pool is full: new requests wait, and the server may throw out or restart old ones (see evictions and retractions).\n\nThe host tier is the exception: it is a large CPU-RAM cache of prompt prefixes that stays pinned near 100% in normal operation and recycles the oldest entries when it needs room. A full host tier is not a problem — only KV or mamba running full is. The evictions/s counter belongs to the device KV cache, not the host tier.", &mut lines);
     section("Stalls", "A stall is a moment when every stream froze because a prompt was being read. Measured as how many times it happened and how many seconds in total over the window. Red ticks mark stalled intervals on the decode and latency plots; orange ticks there mark intervals where the eviction counter advanced (device KV cache freed to make room).", &mut lines);
     section("Cache hit & the L2 tiers", "How much of each new prompt the server already remembers from earlier turns. The cache-misses plot tracks the opposite side: computed prompt tokens/s, the text the GPU had to read because no cache tier held it. High cache hit = fast starts and less work. A sudden drop usually means a restart or very different traffic.\n\nLarge servers often keep a second, bigger cache tier in host RAM (the \"host\" pool). The l2 dev\u{b7}host line shows how much of the recent prefill work was served from the GPU-resident tier vs the host tier; wb\u{b7}rb is how many tokens per second are being written down to, or read back from, that tier. l2 drop/s counts device tokens destroyed without a host backup \u{2014} work the host tier failed to save; it should be zero.", &mut lines);
@@ -1735,7 +1795,7 @@ fn draw_explain(f: &mut Frame, ui: &Ui, t: &Theme, area: Rect) {
     section("Retractions & evictions", "A retraction means a running request was abandoned and restarted — its user watched their answer reset. Evictions free device KV cache slots to make room; the freed prefixes may already be backed up to the host tier, so steady recycling is normal while a spike means memory pressure. l2 drop/s is the harmful one: device tokens destroyed without a host backup, work truly lost.", &mut lines);
 
     if ui.maya {
-        section("Maya engine", "sgtop reads maya's JSON /metrics, not sglang's Prometheus exposition: token rates come from the engine's live decode rate and prompt-progress readings, and the latency percentiles are accumulated from the finished requests maya keeps. The Cache panel shows the engine's own memory tiers instead of sglang's L2 cache: expert vram is the share of routed mixture-of-experts parameters found in the GPU-resident tier, ram·disk·promo are experts a token had to fetch from the RAM tier, the SSD, or promote into VRAM, and engram is the n-gram memory's host cache hit rate. The loop guard counts repeated or stuck answers the engine noticed and stopped.", &mut lines);
+        section("Maya engine", "llmtop reads maya's JSON /metrics, not sglang's Prometheus exposition: token rates come from the engine's live decode rate and prompt-progress readings, and the latency percentiles are accumulated from the finished requests maya keeps. The Cache panel shows the engine's own memory tiers instead of sglang's L2 cache: expert vram is the share of routed mixture-of-experts parameters found in the GPU-resident tier, ram·disk·promo are experts a token had to fetch from the RAM tier, the SSD, or promote into VRAM, and engram is the n-gram memory's host cache hit rate. The loop guard counts repeated or stuck answers the engine noticed and stopped.", &mut lines);
     }
 
     f.render_widget(Paragraph::new(lines).scroll((ui.scroll, 0)), inner);

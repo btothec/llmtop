@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::engine::EngineKind;
 use crate::history::{counter_delta, hist_window_p95, History};
 use crate::metrics::{Sample, SeriesKey};
 
@@ -168,6 +169,7 @@ pub struct MayaExtra {
 pub struct Derived {
     pub model: String,
     pub engine: String,
+    pub engine_kind: EngineKind,
     pub maya: Option<MayaExtra>,
     pub running: Option<f64>,
     pub queue: Option<f64>,
@@ -870,6 +872,7 @@ pub fn derive(h: &History, window_focus: usize) -> Option<Derived> {
     Some(Derived {
         model,
         engine,
+        engine_kind: last.sample.engine.unwrap_or(EngineKind::Sglang),
         maya: maya_extra(h),
         running,
         queue,

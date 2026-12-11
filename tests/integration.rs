@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
-use sgtop::derive::{derive, WINDOWS};
-use sgtop::history::{quantile_from_buckets, History, RING_CAP};
-use sgtop::metrics::{parse, Sample, SeriesKey, BUCKET_CAP, SERIES_CAP};
+use llmtop::derive::{derive, WINDOWS};
+use llmtop::history::{quantile_from_buckets, History, RING_CAP};
+use llmtop::metrics::{parse, Sample, SeriesKey, BUCKET_CAP, SERIES_CAP};
 
 fn fixture() -> String {
     std::fs::read_to_string(concat!(
@@ -294,7 +294,7 @@ fn hostile_label_in_cap_error_is_banner_safe_after_sanitization() {
     let err = parse(&body).unwrap_err().to_string();
     // the raw bail does carry the injected controls
     assert!(err.chars().any(|c| c == '\u{1b}'), "message was: {err:?}");
-    let safe = sgtop::scrape::sanitize_for_terminal(&err);
+    let safe = llmtop::scrape::sanitize_for_terminal(&err);
     assert!(!safe.chars().any(char::is_control), "message was: {safe:?}");
     for notation in ["\\x1b", "\\x7f", "\\r", "\\n"] {
         assert!(safe.contains(notation), "missing {notation}: {safe:?}");
@@ -404,7 +404,7 @@ fn windows_cover_expected_spans() {
 
 #[test]
 fn session_peaks_accumulate_and_reset_on_restart() {
-    use sgtop::derive::{update_peaks, Peaks};
+    use llmtop::derive::{update_peaks, Peaks};
 
     let mut h = History::default();
     let mut peaks = Peaks::default();
@@ -456,16 +456,16 @@ m:other_gauge 7
 #[test]
 fn interval_rejects_non_finite() {
     use clap::Parser as _;
-    use sgtop::args::Args as _Args;
+    use llmtop::args::Args as _Args;
     for bad in ["nan", "NaN", "inf", "-inf", "infinity"] {
-        let res = _Args::try_parse_from(["sgtop", &format!("--interval={bad}")]);
+        let res = _Args::try_parse_from(["llmtop", &format!("--interval={bad}")]);
         assert!(res.is_err(), "--interval {bad} must be rejected");
         let msg = format!("{}", res.unwrap_err().render());
         assert!(msg.contains("finite"), "error for {bad}: {msg}");
     }
     for ok in ["0.5", "10", "1.5"] {
         assert!(
-            _Args::try_parse_from(["sgtop", "--interval", ok]).is_ok(),
+            _Args::try_parse_from(["llmtop", "--interval", ok]).is_ok(),
             "--interval {ok} must be accepted"
         );
     }
@@ -737,7 +737,7 @@ fn reappearance_intervals_are_exactly_those_after_an_absent_predecessor() {
 // interval: the interval that brings the series back contributes no rate.
 #[test]
 fn reappearance_does_not_record_a_peak_spike() {
-    use sgtop::derive::{update_peaks, Peaks};
+    use llmtop::derive::{update_peaks, Peaks};
 
     let mut h = History::default();
     let mut peaks = Peaks::default();
@@ -1005,7 +1005,7 @@ fn stall_flags_use_each_intervals_own_running_count() {
 // reads a scan matching the adjacent ring.
 #[test]
 fn cached_window_scan_tracks_the_ring() {
-    use sgtop::derive::scan_window;
+    use llmtop::derive::scan_window;
 
     let mut h = History::default();
     let t0 = Instant::now();
@@ -1227,7 +1227,7 @@ fn busy_history(steps: usize) -> History {
     h
 }
 
-fn busy_derived() -> sgtop::derive::Derived {
+fn busy_derived() -> llmtop::derive::Derived {
     derive(&busy_history(6), 2).unwrap()
 }
 
@@ -1521,7 +1521,7 @@ fn alarm_latches_flip_on_first_nonzero_interval_and_stay_latched() {
              sglang:num_running_reqs 2\n"
         )
     };
-    let mut a = sgtop::derive::Alarms::default();
+    let mut a = llmtop::derive::Alarms::default();
     let mut h = History::default();
     let t0 = Instant::now();
     h.push(t0, parse(&with_retract(0.0)).unwrap());
@@ -1529,13 +1529,13 @@ fn alarm_latches_flip_on_first_nonzero_interval_and_stay_latched() {
         t0 + Duration::from_secs(1),
         parse(&with_retract(5.0)).unwrap(),
     );
-    sgtop::derive::update_alarms(&mut a, &h);
+    llmtop::derive::update_alarms(&mut a, &h);
     assert!(a.retraction, "first nonzero retraction interval must latch");
     h.push(
         t0 + Duration::from_secs(2),
         parse(&with_retract(5.0)).unwrap(),
     );
-    sgtop::derive::update_alarms(&mut a, &h);
+    llmtop::derive::update_alarms(&mut a, &h);
     assert!(
         a.retraction,
         "session-sticky: a quiet interval never clears it"
@@ -1555,7 +1555,7 @@ fn alarm_latches_clear_on_the_engine_restart_evidence() {
              sglang:realtime_tokens_total{{mode=\"decode\"}} {decode}\n"
         )
     };
-    let mut a = sgtop::derive::Alarms::default();
+    let mut a = llmtop::derive::Alarms::default();
     let mut h = History::default();
     let t0 = Instant::now();
     h.push(t0, parse(&with_retract(0.0, 100.0)).unwrap());
@@ -1563,7 +1563,7 @@ fn alarm_latches_clear_on_the_engine_restart_evidence() {
         t0 + Duration::from_secs(1),
         parse(&with_retract(5.0, 160.0)).unwrap(),
     );
-    sgtop::derive::update_alarms(&mut a, &h);
+    llmtop::derive::update_alarms(&mut a, &h);
     assert!(a.retraction, "the latch must fire before the restart");
     // the token counter drops: the engine restarted, so the fired alarm
     // belongs to the previous process
@@ -1571,7 +1571,7 @@ fn alarm_latches_clear_on_the_engine_restart_evidence() {
         t0 + Duration::from_secs(2),
         parse(&with_retract(5.0, 50.0)).unwrap(),
     );
-    sgtop::derive::update_alarms(&mut a, &h);
+    llmtop::derive::update_alarms(&mut a, &h);
     assert!(
         !a.retraction && !a.http_503 && !a.l2_drop,
         "restart evidence must clear the old session's latches"
@@ -1930,7 +1930,7 @@ fn per_stream_stores_no_speed_when_decode_data_is_missing() {
 // must stay at the 160 interval.
 #[test]
 fn session_peaks_only_grow_until_a_counter_reset() {
-    use sgtop::derive::{update_peaks, Peaks};
+    use llmtop::derive::{update_peaks, Peaks};
 
     let decode_values = [0.0, 40.0, 120.0, 240.0, 400.0, 420.0];
     let mut h = History::default();
